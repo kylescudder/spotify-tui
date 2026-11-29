@@ -194,7 +194,7 @@ fn authorization_request(
 ) -> Result<AuthorizationRequest, CatalogAuthError> {
     let verifier = random_urlsafe(32)?;
     let state = random_urlsafe(24)?;
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+    let challenge = code_challenge(&verifier);
     let mut url = Url::parse(AUTHORIZE_URL).expect("Spotify authorization URL is valid");
     url.query_pairs_mut()
         .append_pair("response_type", "code")
@@ -209,6 +209,10 @@ fn authorization_request(
         verifier,
         state,
     })
+}
+
+fn code_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
 fn random_urlsafe(byte_count: usize) -> Result<String, CatalogAuthError> {
@@ -624,6 +628,15 @@ token_cache = {token_cache:?}
         );
         assert!(!parameters.contains_key("client_secret"));
         assert!(request.verifier.len() >= 43);
+    }
+
+    #[test]
+    fn pkce_s256_challenge_matches_rfc_7636_vector() {
+        // RFC 7636 Appendix B: the S256 challenge for this verifier is fixed.
+        assert_eq!(
+            code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
     }
 
     #[test]
