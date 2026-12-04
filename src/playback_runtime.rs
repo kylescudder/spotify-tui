@@ -759,7 +759,7 @@ mod tests {
             sync::atomic::{AtomicU64, Ordering},
         };
 
-        use zbus::zvariant::OwnedValue;
+        use zbus::OwnedVariant;
 
         struct TestBus {
             address: String,
@@ -868,7 +868,7 @@ mod tests {
             }
 
             #[zbus(property)]
-            fn metadata(&self) -> HashMap<String, OwnedValue> {
+            fn metadata(&self) -> HashMap<String, OwnedVariant> {
                 HashMap::new()
             }
 
@@ -903,9 +903,9 @@ mod tests {
         }
 
         async fn start_mpris(address: &str, pid: u32) -> zbus::Result<zbus::Connection> {
-            zbus::connection::Builder::address(address)?
-                .name(format!("org.mpris.MediaPlayer2.spotifyd.instance{pid}"))?
-                .serve_at("/org/mpris/MediaPlayer2", MockMprisPlayer)?
+            zbus::connection::Builder::address(address)
+                .name(format!("org.mpris.MediaPlayer2.spotifyd.instance{pid}"))
+                .serve_at("/org/mpris/MediaPlayer2", MockMprisPlayer)
                 .build()
                 .await
         }
@@ -915,12 +915,12 @@ mod tests {
             pid: u32,
             activations: tokio::sync::mpsc::UnboundedSender<u32>,
         ) -> zbus::Result<zbus::Connection> {
-            zbus::connection::Builder::address(address)?
-                .name(format!("rs.spotifyd.instance{pid}"))?
+            zbus::connection::Builder::address(address)
+                .name(format!("rs.spotifyd.instance{pid}"))
                 .serve_at(
                     "/rs/spotifyd/Controls",
                     MockSpotifydControls { pid, activations },
-                )?
+                )
                 .build()
                 .await
         }
