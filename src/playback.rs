@@ -6,11 +6,7 @@ use futures_util::StreamExt;
 use std::collections::HashMap;
 use thiserror::Error;
 #[cfg(target_os = "linux")]
-use zbus::{
-    Connection,
-    names::OwnedBusName,
-    zvariant::{OwnedObjectPath, OwnedValue},
-};
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, names::OwnedBusName};
 
 #[cfg(target_os = "linux")]
 const SPOTIFYD_BUS_NAME: &str = "org.mpris.MediaPlayer2.spotifyd";
@@ -164,7 +160,6 @@ pub type PlatformPlaybackSource = crate::local_control::LocalControlPlaybackSour
 impl MprisPlaybackSource {
     pub async fn connect() -> Result<Self, PlaybackError> {
         let connection = zbus::connection::Builder::session()
-            .map_err(|error| PlaybackError::SessionBus(error.to_string()))?
             .method_timeout(DBUS_CALL_TIMEOUT)
             .build()
             .await
@@ -176,7 +171,6 @@ impl MprisPlaybackSource {
     #[cfg(test)]
     pub(crate) async fn connect_to_address(address: String) -> Result<Self, PlaybackError> {
         let connection = zbus::connection::Builder::address(address.as_str())
-            .map_err(|error| PlaybackError::SessionBus(error.to_string()))?
             .build()
             .await
             .map_err(|error| PlaybackError::SessionBus(error.to_string()))?;
@@ -231,7 +225,6 @@ impl MprisPlaybackSource {
 
         MprisPlayerProxy::builder(&self.connection)
             .destination(service)
-            .map_err(mpris_error)?
             .build()
             .await
             .map_err(mpris_error)
@@ -247,7 +240,6 @@ impl PlaybackSource for MprisPlaybackSource {
             .ok_or(PlaybackError::Disconnected)?;
         let controls = SpotifydControlsProxy::builder(&self.connection)
             .destination(service)
-            .map_err(control_error)?
             .build()
             .await
             .map_err(control_error)?;
@@ -285,9 +277,7 @@ impl PlaybackSource for MprisPlaybackSource {
         let service = player.inner().destination().to_owned();
         let properties = zbus::fdo::PropertiesProxy::builder(&self.connection)
             .destination(service.clone())
-            .map_err(mpris_error)?
             .path("/org/mpris/MediaPlayer2")
-            .map_err(mpris_error)?
             .build()
             .await
             .map_err(mpris_error)?;
@@ -367,7 +357,7 @@ trait MprisPlayer {
     fn playback_status(&self) -> zbus::Result<String>;
 
     #[zbus(property)]
-    fn metadata(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+    fn metadata(&self) -> zbus::Result<HashMap<String, OwnedVariant>>;
 
     #[zbus(property)]
     fn position(&self) -> zbus::Result<i64>;
@@ -422,7 +412,7 @@ fn is_missing_object_error(name: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn normalize_metadata(mut metadata: HashMap<String, OwnedValue>) -> TrackMetadata {
+fn normalize_metadata(mut metadata: HashMap<String, OwnedVariant>) -> TrackMetadata {
     TrackMetadata {
         track_id: take_value::<String>(&mut metadata, "xesam:url").or_else(|| {
             take_value::<OwnedObjectPath>(&mut metadata, "mpris:trackid")
@@ -437,9 +427,9 @@ fn normalize_metadata(mut metadata: HashMap<String, OwnedValue>) -> TrackMetadat
 }
 
 #[cfg(target_os = "linux")]
-fn take_value<T>(metadata: &mut HashMap<String, OwnedValue>, key: &str) -> Option<T>
+fn take_value<T>(metadata: &mut HashMap<String, OwnedVariant>, key: &str) -> Option<T>
 where
-    T: TryFrom<OwnedValue>,
+    T: TryFrom<OwnedVariant>,
 {
     metadata.remove(key)?.try_into().ok()
 }
