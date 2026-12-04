@@ -25,7 +25,7 @@ concurrency:
 jobs:
   preflight:
     name: Release preflight
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     outputs:
       version: ${{ steps.version.outputs.version }}
       publish: ${{ steps.version.outputs.publish }}
@@ -99,7 +99,7 @@ jobs:
     name: Homebrew tap deploy-key write
     if: github.event_name == 'workflow_dispatch' && inputs.verify_tap_write
     needs: preflight
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Check out Homebrew tap with deploy key
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -141,7 +141,7 @@ jobs:
   spotifyd-linux-arm64:
     name: Portable Linux ARM64 Spotifyd runtime
     needs: preflight
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     container: rust:1.98.0-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9
     steps:
       - name: Check out source
@@ -369,7 +369,7 @@ jobs:
   assemble:
     name: Assemble release bundle
     needs: [preflight, binaries]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -524,7 +524,7 @@ jobs:
     name: Publish GitHub release
     if: needs.preflight.outputs.publish == 'true'
     needs: [preflight, nix, assemble, test-posix-release, test-windows-release, test-homebrew-release]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
       id-token: write
@@ -550,7 +550,7 @@ jobs:
     name: Update Homebrew tap
     if: needs.preflight.outputs.publish == 'true'
     needs: [preflight, publish]
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

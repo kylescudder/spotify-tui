@@ -16,7 +16,7 @@ concurrency:
 jobs:
   workflows:
     name: GitHub Actions definitions
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -64,7 +64,7 @@ jobs:
 
   spotifyd-control:
     name: Patched Spotifyd control server
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -113,7 +113,7 @@ jobs:
 
   spotifyd-linux-runtime:
     name: Linux ARM64 Spotifyd runtime
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-26.04-arm
     container: rust:1.98.0-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9
     steps:
       - name: Check out source
