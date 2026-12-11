@@ -11,6 +11,7 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -271,6 +272,19 @@ impl Sandbox {
     /// The browser stand-in follows the authorization URL, as a user approving
     /// access in their browser would, instead of only recording it.
     pub fn browser_follows_links(&self) {
+        // Without curl the stand-in cannot follow the link and the journey
+        // would only time out, so say what is missing up front.
+        let curl = Command::new("curl")
+            .arg("--version")
+            .env_clear()
+            .envs(self.env.iter().cloned())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        assert!(
+            curl.is_ok_and(|status| status.success()),
+            "curl must be installed: the browser stand-in uses it to follow the authorization link"
+        );
         fs::write(self.bin.join("browser.follow"), "")
             .expect("browser behaviour should be written");
     }
