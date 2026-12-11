@@ -24,10 +24,10 @@ use crate::{
     },
     config::{HomeConfig, SpotifyApiConfig, TopArtistsRange},
     home::{HomeData, HomeRelease, HomeStep, HomeUpdate, HomeWorker, parse_release_day, unix_now},
+    spotify_endpoints::SpotifyEndpoints,
     spotifyd_device,
 };
 
-const API_BASE_URL: &str = "https://api.spotify.com/v1/";
 const SEARCH_LIMIT: &str = "8";
 const RECENTLY_PLAYED_FETCH_LIMIT: &str = "50";
 const RECENTLY_PLAYED_SECTION_LIMIT: usize = 10;
@@ -488,16 +488,35 @@ impl SpotifyCatalogSource {
         playback: &CatalogPlayback,
         device_id: Option<&str>,
     ) -> Result<(), CatalogError> {
-        match request_playback(&self.agent, playback, device_id, self.token.access_token()) {
+        let url = api_url("me/player/play")?;
+        match request_playback(
+            &self.agent,
+            &url,
+            playback,
+            device_id,
+            self.token.access_token(),
+        ) {
             Err(ureq::Error::StatusCode(401)) => {
                 self.refresh_or_authenticate()?;
-                request_playback(&self.agent, playback, device_id, self.token.access_token())
-                    .map_err(CatalogError::from_playback_http)?;
+                request_playback(
+                    &self.agent,
+                    &url,
+                    playback,
+                    device_id,
+                    self.token.access_token(),
+                )
+                .map_err(CatalogError::from_playback_http)?;
             }
             Err(ureq::Error::StatusCode(403)) => {
                 self.authenticate()?;
-                request_playback(&self.agent, playback, device_id, self.token.access_token())
-                    .map_err(CatalogError::from_playback_http)?;
+                request_playback(
+                    &self.agent,
+                    &url,
+                    playback,
+                    device_id,
+                    self.token.access_token(),
+                )
+                .map_err(CatalogError::from_playback_http)?;
             }
             result => {
                 result.map_err(CatalogError::from_playback_http)?;
@@ -685,6 +704,7 @@ fn play_on_spotifyd(
 
 fn request_playback(
     agent: &ureq::Agent,
+    url: &Url,
     playback: &CatalogPlayback,
     device_id: Option<&str>,
     access_token: &str,
@@ -692,7 +712,7 @@ fn request_playback(
     let authorization = format!("Bearer {access_token}");
     let body = playback_body(playback);
     let mut request = agent
-        .put("https://api.spotify.com/v1/me/player/play")
+        .put(url.as_str())
         .header("Authorization", authorization);
     if let Some(device_id) = device_id {
         request = request.query("device_id", device_id);
@@ -778,9 +798,9 @@ fn playback_body(playback: &CatalogPlayback) -> serde_json::Value {
 }
 
 fn api_url(path: &str) -> Result<Url, CatalogError> {
-    Url::parse(API_BASE_URL)
-        .expect("Spotify API base URL is valid")
-        .join(path)
+    SpotifyEndpoints::from_environment()
+        .map_err(|error| CatalogError::InvalidRequest(error.to_string()))?
+        .api(path)
         .map_err(|error| CatalogError::InvalidRequest(error.to_string()))
 }
 
