@@ -38,7 +38,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
+        # The fewest tests each platform must pass. Platform-gated tests make
+        # the counts differ. Raise a minimum when adding tests; lowering one
+        # needs a reason in the pull request.
+        include:
+          - os: ubuntu-24.04
+            minimum_tests: 248
+          - os: ubuntu-24.04-arm
+            minimum_tests: 248
+          - os: macos-15
+            minimum_tests: 241
+          - os: macos-15-intel
+            minimum_tests: 241
+          - os: windows-2025
+            minimum_tests: 211
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out source
@@ -59,8 +72,23 @@ jobs:
       - name: Lint
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+      - name: Reject skipped tests
+        shell: bash
+        run: |
+          if grep -rnE '#\[ignore' src tests; then
+            echo "::error::Remove #[ignore]: a skipped test hides missing coverage."
+            exit 1
+          fi
+
       - name: Test
-        run: cargo test --locked --all-targets --all-features
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --all-targets --all-features 2>&1 | tee test-results.log
+
+      - name: Verify every test ran
+        shell: bash
+        run: sh scripts/verify-test-results.sh test-results.log "${{ matrix.minimum_tests }}"
 
   spotifyd-control:
     name: Patched Spotifyd control server

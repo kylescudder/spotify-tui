@@ -15,10 +15,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
 
-use crate::config::SpotifyApiConfig;
+use crate::{
+    config::SpotifyApiConfig,
+    spotify_endpoints::{EndpointError, SpotifyEndpoints},
+};
 
-const AUTHORIZE_URL: &str = "https://accounts.spotify.com/authorize";
-const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const EXPIRY_MARGIN: Duration = Duration::from_secs(30);
@@ -126,8 +127,11 @@ pub(crate) fn home_cache_path(config: &SpotifyApiConfig) -> Result<PathBuf, Cata
 }
 
 pub(crate) fn spotify_agent() -> ureq::Agent {
+    // An invalid override is reported by the request that needs it.
+    let https_only =
+        !SpotifyEndpoints::from_environment().is_ok_and(|endpoints| endpoints.allows_plain_http());
     let config = ureq::Agent::config_builder()
-        .https_only(true)
+        .https_only(https_only)
         .timeout_global(Some(HTTP_TIMEOUT))
         .user_agent(concat!("spotify-tui/", env!("CARGO_PKG_VERSION")))
         .build();
@@ -160,8 +164,9 @@ pub(crate) fn refresh_token(
     current: &StoredToken,
     agent: &ureq::Agent,
 ) -> Result<StoredToken, CatalogAuthError> {
+    let token_url = SpotifyEndpoints::from_environment()?.token_url();
     let mut response = agent
-        .post(TOKEN_URL)
+        .post(token_url.as_str())
         .send_form([
             ("grant_type", "refresh_token"),
             ("refresh_token", current.refresh_token.as_str()),
@@ -195,7 +200,7 @@ fn authorization_request(
     let verifier = random_urlsafe(32)?;
     let state = random_urlsafe(24)?;
     let challenge = code_challenge(&verifier);
-    let mut url = Url::parse(AUTHORIZE_URL).expect("Spotify authorization URL is valid");
+    let mut url = SpotifyEndpoints::from_environment()?.authorize_url();
     url.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", config.client_id())
@@ -341,8 +346,9 @@ fn exchange_code(
     verifier: &str,
     agent: &ureq::Agent,
 ) -> Result<StoredToken, CatalogAuthError> {
+    let token_url = SpotifyEndpoints::from_environment()?.token_url();
     let mut response = agent
-        .post(TOKEN_URL)
+        .post(token_url.as_str())
         .send_form([
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -481,6 +487,8 @@ fn launch_browser(_url: &str) -> io::Result<()> {
 
 #[derive(Debug, Error)]
 pub enum CatalogAuthError {
+    #[error(transparent)]
+    Endpoint(#[from] EndpointError),
     #[error("invalid Spotify API redirect URI '{0}'")]
     InvalidRedirectUri(String),
     #[error("could not generate secure OAuth state: {0}")]
