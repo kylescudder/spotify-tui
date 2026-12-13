@@ -648,7 +648,38 @@ make check
 ```
 
 The individual commands are `make format`, `make format-check`, `make lint`,
-and `make test`.
+`make test` and `make e2e`.
+
+### End-to-end tests
+
+`make e2e` runs the journeys in `tests/e2e` against the real `spotify-tui`
+binary in a pseudo-terminal: first-run setup, catalogue sign-in, playback
+controls, Spotifyd going away and coming back, search, queue editing and Home.
+Each test gets its own temporary home and never touches your config, tokens,
+services or Spotify account. Only the outside services are replaced, at the
+boundary the app talks to:
+
+- Spotifyd is a stand-in that speaks the patched daemon's local control
+  protocol, plus MPRIS on a private D-Bus on Linux. Linux needs `dbus-daemon`
+  installed; the tests fail rather than skip without it.
+- Spotify's accounts service and Web API are a loopback fixture, reached
+  through `SPOTIFY_TUI_ACCOUNTS_BASE_URL` and `SPOTIFY_TUI_API_BASE_URL`. These
+  overrides accept only `http://` on `127.0.0.1` or `[::1]`.
+- Service managers, `spotifyd`, `pkill` and the browser opener are recording
+  scripts placed first on `PATH`. The browser stand-in uses `curl` to approve
+  the sign-in.
+
+A failing test keeps its last screen, raw terminal output and the requests each
+stand-in received under `target/tmp/e2e-artifacts/<test>/`, or under
+`E2E_ARTIFACT_DIR` when set. Set `E2E_KEEP_ARTIFACTS=1` to keep them for
+passing tests too.
+
+Real Spotify sign-in pages, audio output, the real per-user service managers,
+Kitty graphics and Windows terminals are not covered and still need checking by
+hand. On Windows only the command-line tests run.
+
+CI fails a run that ignores or filters out tests, or passes fewer than the
+expected number, using `scripts/verify-test-results.sh`.
 
 See [HANDOVER.md](HANDOVER.md) for the product boundary, architecture, execution
 sequence, and acceptance checks.

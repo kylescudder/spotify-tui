@@ -1,0 +1,62 @@
+//! Terminal handling: leaving cleanly and fitting common sizes.
+
+use crate::support::{
+    app::{App, NOW_PLAYING, Options},
+    terminal::{Key, output_contains},
+};
+
+#[test]
+fn quitting_with_q_or_ctrl_c_restores_the_terminal() {
+    for (index, key) in ["q", "ctrl-c"].into_iter().enumerate() {
+        let mut app = App::signed_in(&format!("restore-terminal-{index}"), Options::default());
+        app.wait_for_player();
+        assert!(app.tui.is_on_alternate_screen());
+
+        if key == "q" {
+            app.tui.type_text("q");
+        } else {
+            app.tui.press(Key::CtrlC);
+        }
+
+        assert_eq!(app.tui.wait_for_exit(), 0, "{key}");
+        assert!(
+            !app.tui.is_on_alternate_screen(),
+            "{key}: the alternate screen is left"
+        );
+        let output = app.tui.raw_output();
+        for (sequence, meaning) in [
+            ("\x1b[?2004l", "bracketed paste is turned off"),
+            ("\x1b[?25h", "the cursor is shown again"),
+        ] {
+            assert!(output_contains(&output, sequence), "{key}: {meaning}");
+        }
+    }
+}
+
+#[test]
+fn the_player_fits_small_terminals_and_survives_resizing() {
+    let mut app = App::signed_in(
+        "terminal-sizes",
+        Options {
+            rows: 24,
+            cols: 80,
+            ..Options::default()
+        },
+    );
+    let screen = app.wait_for_player();
+    for detail in ["Night Roads", "Volume 50%", "Space play/pause"] {
+        assert!(screen.contains(detail), "{detail} fits at 80x24:\n{screen}");
+    }
+
+    for (rows, cols) in [(16, 44), (40, 140), (24, 80)] {
+        app.tui.resize(rows, cols);
+        app.tui
+            .wait_until(&format!("the player at {cols}x{rows}"), |screen| {
+                screen.contains(NOW_PLAYING) && screen.lines().count() == usize::from(rows)
+            });
+    }
+    app.tui.type_text(" ");
+    app.tui.wait_for_text("PAUSED");
+    app.tui.type_text("q");
+    assert_eq!(app.tui.wait_for_exit(), 0);
+}
