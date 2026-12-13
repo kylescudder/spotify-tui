@@ -43,14 +43,16 @@ fn the_player_fits_small_terminals_and_survives_resizing() {
             ..Options::default()
         },
     );
-    let screen = app.wait_for_player();
+    app.wait_for_player();
+    // The hint line is drawn last, so waiting for it also waits out a
+    // half-drawn frame.
+    let screen = app.tui.wait_until(
+        "the player at 80x24 with every key hint complete",
+        |screen| screen.contains(NOW_PLAYING) && key_hints_are_complete(screen),
+    );
     for detail in ["Night Roads", "Volume 50%", "Space play/pause", "q quit"] {
         assert!(screen.contains(detail), "{detail} fits at 80x24:\n{screen}");
     }
-    assert!(
-        key_hints_are_complete(&screen),
-        "every key hint is complete at 80x24:\n{screen}"
-    );
 
     for (rows, cols) in [(16, 44), (40, 140), (24, 80)] {
         app.tui.resize(rows, cols);
