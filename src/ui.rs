@@ -153,9 +153,17 @@ fn render_configure_onboarding(
         rows[9],
     );
     frame.render_widget(
-        Paragraph::new("Enter save & continue  ·  Ctrl-U clear  ·  Esc quit")
-            .style(Style::default().fg(theme.muted()))
-            .alignment(Alignment::Center),
+        Paragraph::new(fit_hints(
+            &[
+                (3, "Enter save & continue"),
+                (1, "Ctrl-U clear"),
+                (2, "Esc quit"),
+            ],
+            "  ·  ",
+            rows[11].width,
+        ))
+        .style(Style::default().fg(theme.muted()))
+        .alignment(Alignment::Center),
         rows[11],
     );
 }
@@ -320,11 +328,16 @@ fn render_compact_onboarding(
             Line::from(state.redirect_uri()).style(Style::default().fg(theme.warning())),
             Line::from(format!("Client ID > {}█", state.client_id()))
                 .style(Style::default().fg(theme.foreground())),
-            Line::from(
-                state
-                    .error()
-                    .unwrap_or("Enter continue · Ctrl-U clear · Esc quit"),
-            )
+            Line::from(state.error().map_or_else(
+                || {
+                    fit_hints(
+                        &[(3, "Enter continue"), (1, "Ctrl-U clear"), (2, "Esc quit")],
+                        HINT_SEPARATOR,
+                        area.width,
+                    )
+                },
+                str::to_owned,
+            ))
             .style(Style::default().fg(if state.error().is_some() {
                 theme.error()
             } else {
@@ -339,11 +352,20 @@ fn render_compact_onboarding(
             ),
             Line::from("Client ID saved. Authorize Spotify to create the local token.")
                 .style(Style::default().fg(theme.foreground())),
-            Line::from(
-                state
-                    .error()
-                    .unwrap_or("Enter open Spotify · e edit client ID · q quit"),
-            )
+            Line::from(state.error().map_or_else(
+                || {
+                    fit_hints(
+                        &[
+                            (3, "Enter open Spotify"),
+                            (1, "e edit client ID"),
+                            (2, "q quit"),
+                        ],
+                        HINT_SEPARATOR,
+                        area.width,
+                    )
+                },
+                str::to_owned,
+            ))
             .style(Style::default().fg(if state.error().is_some() {
                 theme.error()
             } else {
@@ -560,15 +582,20 @@ fn render_playback(
         progress_area,
     );
 
-    let help = if area.width >= 90 {
-        "v queue · / search · H home · A artist · b album · Space play/pause · p/n track · q quit"
-    } else if area.width >= 70 {
-        "v queue · / search · A artist · b album · Space play/pause · p/n track · q quit"
-    } else if area.width >= 54 {
-        "v queue · / search · A artist · b album · Space play · q quit"
-    } else {
-        "v queue · / search · A artist · b album · q"
-    };
+    let help = fit_hints(
+        &[
+            (6, "v queue"),
+            (7, "/ search"),
+            (1, "H home"),
+            (5, "A artist"),
+            (4, "b album"),
+            (3, "Space play/pause"),
+            (2, "p/n track"),
+            (8, "q quit"),
+        ],
+        HINT_SEPARATOR,
+        help_area.width,
+    );
     frame.render_widget(
         Paragraph::new(help)
             .style(Style::default().fg(theme.muted()))
@@ -637,13 +664,20 @@ fn render_home(
         layout[2],
     );
 
-    let help = if area.width >= 120 {
-        "j/k navigate · Enter open/play · Q queue · v view queue · Space pause · / search · R refresh · Esc player"
-    } else if area.width >= 70 {
-        "j/k · Enter open/play · Q queue · v queue · / search · Esc player"
-    } else {
-        "j/k · Enter open · Q add · v queue · Esc player"
-    };
+    let help = fit_hints(
+        &[
+            (7, "j/k"),
+            (6, "Enter open/play"),
+            (5, "Q queue"),
+            (4, "v queue"),
+            (2, "Space pause"),
+            (3, "/ search"),
+            (1, "R refresh"),
+            (8, "Esc player"),
+        ],
+        HINT_SEPARATOR,
+        layout[3].width,
+    );
     frame.render_widget(
         Paragraph::new(help)
             .style(Style::default().fg(theme.muted()))
@@ -852,10 +886,36 @@ fn render_queue(frame: &mut Frame, area: Rect, queue: &crate::queue::QueueState,
             .style(Style::default().fg(color)),
         layout[3],
     );
+    let width = layout[4].width;
     let help = if editable {
-        "j/k select · d remove · J/K move · c clear\nR refresh · Space pause · Esc back"
+        Text::from(vec![
+            Line::from(fit_hints(
+                &[
+                    (4, "j/k select"),
+                    (3, "d remove"),
+                    (2, "J/K move"),
+                    (1, "c clear"),
+                ],
+                HINT_SEPARATOR,
+                width,
+            )),
+            Line::from(fit_hints(
+                &[(1, "R refresh"), (2, "Space pause"), (3, "Esc back")],
+                HINT_SEPARATOR,
+                width,
+            )),
+        ])
     } else {
-        "j/k select · R refresh · Space pause · Esc back"
+        Text::from(fit_hints(
+            &[
+                (4, "j/k select"),
+                (1, "R refresh"),
+                (2, "Space pause"),
+                (3, "Esc back"),
+            ],
+            HINT_SEPARATOR,
+            width,
+        ))
     };
     frame.render_widget(
         Paragraph::new(help)
@@ -883,7 +943,7 @@ fn render_browser(
                 area,
                 label,
                 theme.warning(),
-                "Esc back · H home · q quit",
+                &[(2, "Esc back"), (1, "H home"), (3, "q quit")],
                 theme,
             );
         }
@@ -893,7 +953,12 @@ fn render_browser(
                 area,
                 message,
                 theme.error(),
-                "Esc back · / new search · H home · q quit",
+                &[
+                    (3, "Esc back"),
+                    (2, "/ new search"),
+                    (1, "H home"),
+                    (4, "q quit"),
+                ],
                 theme,
             );
         }
@@ -950,15 +1015,26 @@ fn render_browser(
                 frame.render_stateful_widget(list, list_area, &mut list_state);
             }
 
-            let help = if area.width >= 80 {
-                "j/k · Enter open/play · Q add · v queue · / search · H home · Esc back"
-            } else if area.width >= 70 {
-                "j/k · Enter open/play · Q add · v queue · / search · Esc back"
-            } else {
-                "j/k · Enter open · Q add · v queue · Esc back"
-            };
+            let help = browser.queue_status().map_or_else(
+                || {
+                    fit_hints(
+                        &[
+                            (6, "j/k"),
+                            (5, "Enter open/play"),
+                            (4, "Q add"),
+                            (3, "v queue"),
+                            (2, "/ search"),
+                            (1, "H home"),
+                            (7, "Esc back"),
+                        ],
+                        HINT_SEPARATOR,
+                        layout[2].width,
+                    )
+                },
+                str::to_owned,
+            );
             frame.render_widget(
-                Paragraph::new(browser.queue_status().unwrap_or(help))
+                Paragraph::new(help)
                     .style(Style::default().fg(theme.muted()))
                     .alignment(Alignment::Center),
                 layout[2],
@@ -1043,7 +1119,7 @@ fn render_browser_message(
     area: Rect,
     message: &str,
     color: Color,
-    help: &str,
+    hints: &[(u8, &str)],
     theme: &Theme,
 ) {
     let centered = Layout::default()
@@ -1058,7 +1134,8 @@ fn render_browser_message(
     frame.render_widget(
         Paragraph::new(Text::from(vec![
             Line::from(message).style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
-            Line::from(help).style(Style::default().fg(theme.muted())),
+            Line::from(fit_hints(hints, HINT_SEPARATOR, centered.width))
+                .style(Style::default().fg(theme.muted())),
         ]))
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: true }),
@@ -1175,6 +1252,32 @@ fn status_color_for_playback(playback: &crate::app::PlaybackState, theme: &Theme
         | crate::playback::PlaybackStatus::Stopped
         | crate::playback::PlaybackStatus::Unknown(_) => theme.muted(),
     }
+}
+
+/// The separator between key hints on a hint line.
+const HINT_SEPARATOR: &str = " · ";
+
+/// Joins `hints` in order into a line at most `width` display columns wide.
+/// Each hint has a priority: while the line is too wide, the hints with the
+/// lowest priority are dropped, so every hint shown is whole.
+fn fit_hints(hints: &[(u8, &str)], separator: &str, width: u16) -> String {
+    let mut priorities = hints
+        .iter()
+        .map(|(priority, _)| *priority)
+        .collect::<Vec<_>>();
+    priorities.sort_unstable();
+    priorities
+        .into_iter()
+        .map(|lowest| {
+            hints
+                .iter()
+                .filter(|(priority, _)| *priority >= lowest)
+                .map(|(_, hint)| *hint)
+                .collect::<Vec<_>>()
+                .join(separator)
+        })
+        .find(|line| Line::raw(line.as_str()).width() <= usize::from(width))
+        .unwrap_or_default()
 }
 
 fn format_duration(duration: std::time::Duration) -> String {
@@ -2008,5 +2111,170 @@ background = "#010203"
         let text = render_to_text(&home_state(), 40, 12);
 
         assert!(text.contains("Home"), "{text}");
+    }
+
+    /// The rendered row that contains `marker`, without borders or padding.
+    fn row_with<'a>(text: &'a str, marker: &str) -> &'a str {
+        text.lines()
+            .find(|line| line.contains(marker))
+            .map_or("", |line| {
+                line.trim_matches(|character: char| character == '│' || character.is_whitespace())
+            })
+    }
+
+    fn playing_state() -> AppState {
+        let mut state = AppState::default();
+        state.reduce(AppEvent::PlaybackUpdated {
+            snapshot: PlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                track: TrackMetadata {
+                    track_id: Some("spotify:track:one".to_owned()),
+                    title: Some("Live track".to_owned()),
+                    artists: vec!["Artist".to_owned()],
+                    album: Some("Album".to_owned()),
+                    duration: Some(Duration::from_secs(180)),
+                    art_url: None,
+                },
+                position: Duration::from_secs(12),
+                volume: 0.5,
+            },
+            observed_at: Instant::now(),
+        });
+        state
+    }
+
+    #[test]
+    fn player_key_hints_fit_the_hint_line_at_every_width() {
+        let state = playing_state();
+        for (width, height, expected) in [
+            (
+                80,
+                24,
+                "v queue · / search · A artist · b album · Space play/pause · q quit",
+            ),
+            (44, 16, "v queue · / search · A artist · q quit"),
+            (60, 20, "v queue · / search · A artist · b album · q quit"),
+            (
+                86,
+                24,
+                "v queue · / search · A artist · b album · Space play/pause · p/n track · q quit",
+            ),
+            (
+                100,
+                30,
+                "v queue · / search · H home · A artist · b album · Space play/pause · p/n track · q quit",
+            ),
+        ] {
+            let text = render_to_text(&state, width, height);
+            assert_eq!(
+                row_with(&text, "v queue"),
+                expected,
+                "player hints at {width}x{height}:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_and_onboarding_key_hints_stay_whole_in_a_small_terminal() {
+        use crate::queue::{QueueEntry, QueueSnapshot};
+
+        let mut home = home_state();
+        home.reduce(AppEvent::PlaybackDisconnected);
+        let mut page = AppState::default();
+        page.browser_mut().apply(BrowserCommand::OpenSearch);
+        page.browser_mut().apply(BrowserCommand::Insert('x'));
+        page.browser_mut().apply(BrowserCommand::Submit);
+        page.browser_mut().resolve(CatalogEvent::Loaded {
+            request_id: 1,
+            page: CatalogPage::Search {
+                query: "x".to_owned(),
+                items: vec![],
+            },
+        });
+        let mut error = AppState::default();
+        error.browser_mut().apply(BrowserCommand::OpenSearch);
+        error.browser_mut().apply(BrowserCommand::Insert('x'));
+        error.browser_mut().apply(BrowserCommand::Submit);
+        error.browser_mut().resolve(CatalogEvent::Failed {
+            request_id: 1,
+            message: "Search failed".to_owned(),
+        });
+        let mut queue = AppState::default();
+        queue.browse(BrowserCommand::OpenQueue);
+        queue.browser_mut().resolve(CatalogEvent::QueueLoaded {
+            request_id: 1,
+            result: Ok(QueueSnapshot {
+                revision: "v1".into(),
+                editable: true,
+                context_count: 0,
+                notice: None,
+                entries: vec![QueueEntry {
+                    uri: "spotify:track:first".into(),
+                    name: "First track".into(),
+                    detail: "Artist".into(),
+                }],
+            }),
+        });
+
+        for (state, marker, expected) in [
+            (&home, "Esc player", "j/k · Enter open/play · Esc player"),
+            (
+                &page,
+                "Esc back",
+                "j/k · Enter open/play · Q add · Esc back",
+            ),
+            (&error, "Esc back", "Esc back · / new search · q quit"),
+            (&queue, "j/k select", "j/k select · d remove · J/K move"),
+            (&queue, "Esc back", "R refresh · Space pause · Esc back"),
+        ] {
+            let text = render_to_text(state, 44, 16);
+            assert_eq!(row_with(&text, marker), expected, "at 44x16:\n{text}");
+        }
+
+        let config = Config::default();
+        let path = std::path::PathBuf::from("/tmp/spotify-tui/config.toml");
+        let redirect_uri = "http://127.0.0.1:8989/callback".to_owned();
+        for (state, width, height, marker, expected) in [
+            (
+                OnboardingState::authorize(
+                    path.clone(),
+                    "client-id".to_owned(),
+                    redirect_uri.clone(),
+                    None,
+                ),
+                44,
+                16,
+                "Enter open Spotify",
+                "Enter open Spotify · q quit",
+            ),
+            (
+                OnboardingState::edit_client_id(path, String::new(), redirect_uri),
+                54,
+                20,
+                "Enter save",
+                "Enter save & continue  ·  Esc quit",
+            ),
+        ] {
+            let mut terminal =
+                Terminal::new(TestBackend::new(width, height)).expect("test backend is infallible");
+            terminal
+                .draw(|frame| render_onboarding(frame, &state, config.theme()))
+                .expect("test backend is infallible");
+            let text = rendered_text(&terminal);
+            assert_eq!(
+                row_with(&text, marker),
+                expected,
+                "onboarding at {width}x{height}:\n{text}"
+            );
+        }
+    }
+    #[test]
+    fn key_hints_drop_the_lowest_priority_first_and_keep_their_order() {
+        let hints = [(2, "a b"), (1, "c d"), (3, "e f")];
+        // "·" is two bytes but one column, so the full line is 15 columns.
+        assert_eq!(fit_hints(&hints, HINT_SEPARATOR, 15), "a b · c d · e f");
+        assert_eq!(fit_hints(&hints, HINT_SEPARATOR, 14), "a b · e f");
+        assert_eq!(fit_hints(&hints, HINT_SEPARATOR, 8), "e f");
+        assert_eq!(fit_hints(&hints, HINT_SEPARATOR, 2), "");
     }
 }
