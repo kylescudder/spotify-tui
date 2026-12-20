@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   workflows:
-    name: GitHub Actions definitions
+    name: Check (workflows)
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
@@ -34,7 +34,7 @@ jobs:
           "$RUNNER_TEMP/actionlint" -color
 
   rust:
-    name: Rust (${{ matrix.os }})
+    name: Check (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -91,7 +91,7 @@ jobs:
         run: sh scripts/verify-test-results.sh test-results.log "${{ matrix.minimum_tests }}"
 
   spotifyd-control:
-    name: Patched Spotifyd control server
+    name: E2E (spotifyd)
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
@@ -140,7 +140,7 @@ jobs:
           queue_control::tests
 
   spotifyd-linux-runtime:
-    name: Linux ARM64 Spotifyd runtime
+    name: E2E (spotifyd arm64)
     runs-on: ubuntu-24.04-arm
     container: rust:1.98.0-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9
     steps:
@@ -182,7 +182,7 @@ jobs:
           spotifyd-upstream/target/release/spotifyd
 
   nix:
-    name: Nix flake (${{ matrix.os }})
+    name: Check (nix, ${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -205,7 +205,7 @@ jobs:
         run: nix build --print-build-logs
 
   installers:
-    name: Installers (${{ matrix.os }})
+    name: Build (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -250,7 +250,7 @@ jobs:
         run: shellcheck scripts/*.sh tests/*.sh
 
   windows-installer:
-    name: Installer (Windows)
+    name: Build (Windows)
     runs-on: windows-2025
     steps:
       - name: Check out source
