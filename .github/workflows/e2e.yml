@@ -1,4 +1,4 @@
-name: End-to-end
+name: E2E
 
 on:
   pull_request:
@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   tui:
-    name: TUI journeys (${{ matrix.os }})
+    name: E2E (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
