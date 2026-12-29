@@ -10,8 +10,9 @@ use crate::{
     app::{AppState, ArtworkState, ConnectionState},
     artwork::ArtworkRenderer,
     browser::BrowserView,
-    catalog::CatalogItemKind,
+    catalog::{CatalogItem, CatalogItemKind},
     config::Theme,
+    home::{HomePage, HomeSectionStatus},
     onboarding::{OnboardingStage, OnboardingState},
 };
 
@@ -152,9 +153,17 @@ fn render_configure_onboarding(
         rows[9],
     );
     frame.render_widget(
-        Paragraph::new("Enter save & continue  ·  Ctrl-U clear  ·  Esc quit")
-            .style(Style::default().fg(theme.muted()))
-            .alignment(Alignment::Center),
+        Paragraph::new(fit_hints(
+            &[
+                (3, "Enter save & continue"),
+                (1, "Ctrl-U clear"),
+                (2, "Esc quit"),
+            ],
+            "  ·  ",
+            rows[11].width,
+        ))
+        .style(Style::default().fg(theme.muted()))
+        .alignment(Alignment::Center),
         rows[11],
     );
 }
@@ -202,7 +211,7 @@ fn render_authorize_onboarding(
         rows[2],
     );
     frame.render_widget(
-        Paragraph::new("A browser will ask Spotify for playback permission.")
+        Paragraph::new("A browser will ask Spotify for playback and library access.")
             .style(Style::default().fg(theme.muted()))
             .alignment(Alignment::Center),
         rows[3],
@@ -319,11 +328,16 @@ fn render_compact_onboarding(
             Line::from(state.redirect_uri()).style(Style::default().fg(theme.warning())),
             Line::from(format!("Client ID > {}█", state.client_id()))
                 .style(Style::default().fg(theme.foreground())),
-            Line::from(
-                state
-                    .error()
-                    .unwrap_or("Enter continue · Ctrl-U clear · Esc quit"),
-            )
+            Line::from(state.error().map_or_else(
+                || {
+                    fit_hints(
+                        &[(3, "Enter continue"), (1, "Ctrl-U clear"), (2, "Esc quit")],
+                        HINT_SEPARATOR,
+                        area.width,
+                    )
+                },
+                str::to_owned,
+            ))
             .style(Style::default().fg(if state.error().is_some() {
                 theme.error()
             } else {
@@ -338,11 +352,20 @@ fn render_compact_onboarding(
             ),
             Line::from("Client ID saved. Authorize Spotify to create the local token.")
                 .style(Style::default().fg(theme.foreground())),
-            Line::from(
-                state
-                    .error()
-                    .unwrap_or("Enter open Spotify · e edit client ID · q quit"),
-            )
+            Line::from(state.error().map_or_else(
+                || {
+                    fit_hints(
+                        &[
+                            (3, "Enter open Spotify"),
+                            (1, "e edit client ID"),
+                            (2, "q quit"),
+                        ],
+                        HINT_SEPARATOR,
+                        area.width,
+                    )
+                },
+                str::to_owned,
+            ))
             .style(Style::default().fg(if state.error().is_some() {
                 theme.error()
             } else {
@@ -384,11 +407,16 @@ pub fn render(
 
     frame.render_widget(block, area);
 
+    if matches!(state.browser().view(), BrowserView::Home) {
+        render_home(frame, inner, state, theme, artwork_renderer);
+        return;
+    }
+
     if !matches!(state.browser().view(), BrowserView::Closed) {
         render_browser(
             frame,
             inner,
-            state.browser().view(),
+            state.browser(),
             state.catalog_artwork(),
             theme,
             artwork_renderer,
@@ -554,15 +582,20 @@ fn render_playback(
         progress_area,
     );
 
-    let help = if area.width >= 90 {
-        "/ search · Space play/pause · p/n track · h/l seek · j/k volume · q quit"
-    } else if area.width >= 64 {
-        "/ search · Space play/pause · p/n track · h/l seek · q quit"
-    } else if area.width >= 48 {
-        "/ search · Space play · p/n track · q quit"
-    } else {
-        "/ search · Space play · q"
-    };
+    let help = fit_hints(
+        &[
+            (6, "v queue"),
+            (7, "/ search"),
+            (1, "H home"),
+            (5, "A artist"),
+            (4, "b album"),
+            (3, "Space play/pause"),
+            (2, "p/n track"),
+            (8, "q quit"),
+        ],
+        HINT_SEPARATOR,
+        help_area.width,
+    );
     frame.render_widget(
         Paragraph::new(help)
             .style(Style::default().fg(theme.muted()))
@@ -571,16 +604,338 @@ fn render_playback(
     );
 }
 
+fn render_home(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    artwork_renderer: &mut ArtworkRenderer,
+) {
+    let home = state.browser().home();
+    let selected = state.browser().home_selected();
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Fill(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .margin(1)
+        .split(area);
+    let heading = Text::from(vec![
+        Line::from("Home").style(
+            Style::default()
+                .fg(theme.accent())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Line::from("Recent plays, new releases, and your library")
+            .style(Style::default().fg(theme.muted())),
+    ]);
+    frame.render_widget(Paragraph::new(heading).wrap(Wrap { trim: true }), layout[0]);
+
+    let list_area = catalog_list_area(
+        frame,
+        layout[1],
+        home.artwork_url(selected).is_some(),
+        state.catalog_artwork(),
+        theme,
+        artwork_renderer,
+    );
+    let (rows, selected_row) = home_rows(home, selected, theme);
+    let list = List::new(rows)
+        .highlight_symbol("› ")
+        .highlight_style(catalog_highlight_style(theme))
+        .scroll_padding(1);
+    let mut list_state = ListState::default().with_selected(selected_row);
+    frame.render_stateful_widget(list, list_area, &mut list_state);
+
+    frame.render_widget(
+        state
+            .browser()
+            .queue_status()
+            .map_or_else(
+                || home_now_playing(state, theme),
+                |status| {
+                    Paragraph::new(status.to_owned()).style(Style::default().fg(theme.accent()))
+                },
+            )
+            .alignment(Alignment::Center),
+        layout[2],
+    );
+
+    let help = fit_hints(
+        &[
+            (7, "j/k"),
+            (6, "Enter open/play"),
+            (5, "Q queue"),
+            (4, "v queue"),
+            (2, "Space pause"),
+            (3, "/ search"),
+            (1, "R refresh"),
+            (8, "Esc player"),
+        ],
+        HINT_SEPARATOR,
+        layout[3].width,
+    );
+    frame.render_widget(
+        Paragraph::new(help)
+            .style(Style::default().fg(theme.muted()))
+            .alignment(Alignment::Center),
+        layout[3],
+    );
+}
+
+fn home_rows(
+    home: &HomePage,
+    selected: usize,
+    theme: &Theme,
+) -> (Vec<ListItem<'static>>, Option<usize>) {
+    let mut rows = Vec::new();
+    let mut selected_row = None;
+    let mut item_index = 0;
+    for section in home.sections() {
+        if !rows.is_empty() {
+            rows.push(ListItem::new(""));
+        }
+        let title = if *section.status() == HomeSectionStatus::Loading {
+            format!("{} · loading…", section.kind().title())
+        } else {
+            section.kind().title().to_owned()
+        };
+        rows.push(ListItem::new(
+            Line::from(title).style(
+                Style::default()
+                    .fg(theme.accent())
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ));
+        if let HomeSectionStatus::Notice(notice) = section.status() {
+            rows.push(ListItem::new(
+                Line::from(notice.clone()).style(Style::default().fg(theme.warning())),
+            ));
+        }
+        for item in section.items() {
+            if item_index == selected {
+                selected_row = Some(rows.len());
+            }
+            rows.push(catalog_list_item(item, theme));
+            item_index += 1;
+        }
+        if section.items().is_empty() && *section.status() == HomeSectionStatus::Ready {
+            rows.push(ListItem::new(
+                Line::from(section.kind().empty_message())
+                    .style(Style::default().fg(theme.muted())),
+            ));
+        }
+    }
+    (rows, selected_row)
+}
+
+fn home_now_playing(state: &AppState, theme: &Theme) -> Paragraph<'static> {
+    let Some(playback) = state
+        .playback()
+        .filter(|_| matches!(state.connection(), ConnectionState::Connected))
+    else {
+        return Paragraph::new(status_text(state))
+            .style(Style::default().fg(status_color(state, theme)));
+    };
+    let status = playback.status().to_string().to_ascii_uppercase();
+    let title = playback.track().title.as_deref().unwrap_or("Unknown track");
+    let summary = if playback.track().artists.is_empty() {
+        format!("{status} · {title}")
+    } else {
+        format!(
+            "{status} · {title} — {}",
+            playback.track().artists.join(", ")
+        )
+    };
+    Paragraph::new(summary).style(Style::default().fg(status_color_for_playback(playback, theme)))
+}
+
+fn catalog_list_item(item: &CatalogItem, theme: &Theme) -> ListItem<'static> {
+    let tag = match item.kind() {
+        CatalogItemKind::Artist => "[Artist]",
+        CatalogItemKind::Album => "[Album]",
+        CatalogItemKind::Track => "[Track]",
+        CatalogItemKind::Playlist => "[Playlist]",
+    };
+    let mut spans = vec![
+        Span::styled(format!("{tag:<11}"), Style::default().fg(theme.muted())),
+        Span::styled(
+            item.name().to_owned(),
+            Style::default().fg(theme.foreground()),
+        ),
+    ];
+    if !item.detail().is_empty() {
+        spans.push(Span::styled(
+            format!(" — {}", item.detail()),
+            Style::default().fg(theme.muted()),
+        ));
+    }
+    ListItem::new(Line::from(spans))
+}
+
+fn catalog_highlight_style(theme: &Theme) -> Style {
+    Style::default()
+        .fg(theme.accent())
+        .bg(theme.border())
+        .add_modifier(Modifier::BOLD)
+}
+
+fn render_queue(frame: &mut Frame, area: Rect, queue: &crate::queue::QueueState, theme: &Theme) {
+    let layout = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Length(3),
+        Constraint::Min(1),
+        Constraint::Length(3),
+        Constraint::Length(2),
+    ])
+    .margin(1)
+    .split(area);
+    let snapshot = queue.snapshot.as_ref();
+    let editable = snapshot.is_some_and(|s| s.editable);
+    let title = if editable {
+        "Queue — added tracks"
+    } else {
+        "Queue — upcoming tracks (read-only)"
+    };
+    frame.render_widget(
+        Paragraph::new(title).style(
+            Style::default()
+                .fg(theme.accent())
+                .add_modifier(Modifier::BOLD),
+        ),
+        layout[0],
+    );
+    let notice = snapshot.map_or_else(String::new, |s| {
+        s.notice.clone().unwrap_or_else(|| {
+            format!(
+                "{} added {} · {} automatic {} {}. Edits preserve current playback.",
+                s.entries.len(),
+                if s.entries.len() == 1 {
+                    "track"
+                } else {
+                    "tracks"
+                },
+                s.context_count,
+                if s.context_count == 1 {
+                    "track"
+                } else {
+                    "tracks"
+                },
+                if s.context_count == 1 {
+                    "follows"
+                } else {
+                    "follow"
+                }
+            )
+        })
+    });
+    frame.render_widget(
+        Paragraph::new(notice)
+            .wrap(Wrap { trim: true })
+            .style(Style::default().fg(theme.muted())),
+        layout[1],
+    );
+    if let Some(snapshot) = snapshot {
+        if snapshot.entries.is_empty() {
+            frame.render_widget(
+                Paragraph::new(if editable {
+                    "No added tracks"
+                } else {
+                    "Queue is empty"
+                })
+                .style(Style::default().fg(theme.muted())),
+                layout[2],
+            );
+        } else {
+            let items = snapshot.entries.iter().map(|entry| {
+                let detail = if entry.detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", entry.detail)
+                };
+                ListItem::new(Line::from(vec![
+                    Span::styled(entry.name.clone(), Style::default().fg(theme.foreground())),
+                    Span::styled(detail, Style::default().fg(theme.muted())),
+                ]))
+            });
+            let list = List::new(items)
+                .highlight_symbol("› ")
+                .highlight_style(catalog_highlight_style(theme));
+            let mut selection = ListState::default().with_selected(Some(queue.selected));
+            frame.render_stateful_widget(list, layout[2], &mut selection);
+        }
+    }
+    let (status, color) = if queue.pending.is_some() {
+        ("Loading/updating queue…", theme.warning())
+    } else if queue.confirm_clear {
+        (
+            "Clear added tracks? y confirm · n/Esc cancel",
+            theme.warning(),
+        )
+    } else if let Some(error) = queue.error.as_deref() {
+        (error, theme.error())
+    } else {
+        ("", theme.muted())
+    };
+    frame.render_widget(
+        Paragraph::new(status)
+            .wrap(Wrap { trim: true })
+            .style(Style::default().fg(color)),
+        layout[3],
+    );
+    let width = layout[4].width;
+    let help = if editable {
+        Text::from(vec![
+            Line::from(fit_hints(
+                &[
+                    (4, "j/k select"),
+                    (3, "d remove"),
+                    (2, "J/K move"),
+                    (1, "c clear"),
+                ],
+                HINT_SEPARATOR,
+                width,
+            )),
+            Line::from(fit_hints(
+                &[(1, "R refresh"), (2, "Space pause"), (3, "Esc back")],
+                HINT_SEPARATOR,
+                width,
+            )),
+        ])
+    } else {
+        Text::from(fit_hints(
+            &[
+                (4, "j/k select"),
+                (1, "R refresh"),
+                (2, "Space pause"),
+                (3, "Esc back"),
+            ],
+            HINT_SEPARATOR,
+            width,
+        ))
+    };
+    frame.render_widget(
+        Paragraph::new(help)
+            .wrap(Wrap { trim: true })
+            .style(Style::default().fg(theme.muted())),
+        layout[4],
+    );
+}
+
 fn render_browser(
     frame: &mut Frame,
     area: Rect,
-    view: &BrowserView,
+    browser: &crate::browser::BrowserState,
     artwork: &ArtworkState,
     theme: &Theme,
     artwork_renderer: &mut ArtworkRenderer,
 ) {
-    match view {
-        BrowserView::Closed => {}
+    match browser.view() {
+        BrowserView::Queue => render_queue(frame, area, browser.queue(), theme),
+        BrowserView::Closed | BrowserView::Home => {}
         BrowserView::Editing { query } => render_search_editor(frame, area, query, theme),
         BrowserView::Loading { label } => {
             render_browser_message(
@@ -588,7 +943,7 @@ fn render_browser(
                 area,
                 label,
                 theme.warning(),
-                "Esc back · q quit",
+                &[(2, "Esc back"), (1, "H home"), (3, "q quit")],
                 theme,
             );
         }
@@ -598,7 +953,12 @@ fn render_browser(
                 area,
                 message,
                 theme.error(),
-                "Esc back · / new search · q quit",
+                &[
+                    (3, "Esc back"),
+                    (2, "/ new search"),
+                    (1, "H home"),
+                    (4, "q quit"),
+                ],
                 theme,
             );
         }
@@ -612,7 +972,7 @@ fn render_browser(
                 ])
                 .margin(1)
                 .split(area);
-            let heading = Text::from(vec![
+            let mut heading = Text::from(vec![
                 Line::from(page.title()).style(
                     Style::default()
                         .fg(theme.accent())
@@ -620,6 +980,11 @@ fn render_browser(
                 ),
                 Line::from(page.subtitle()).style(Style::default().fg(theme.muted())),
             ]);
+            if let Some(label) = browser.artist_follow_label() {
+                heading
+                    .lines
+                    .push(Line::from(label).style(Style::default().fg(theme.accent())));
+            }
             frame.render_widget(Paragraph::new(heading).wrap(Wrap { trim: true }), layout[0]);
 
             let list_area = catalog_list_area(
@@ -639,43 +1004,35 @@ fn render_browser(
                     list_area,
                 );
             } else {
-                let items = page.items().iter().map(|item| {
-                    let tag = match item.kind() {
-                        CatalogItemKind::Artist => "[Artist]",
-                        CatalogItemKind::Album => "[Album]",
-                        CatalogItemKind::Track => "[Track]",
-                        CatalogItemKind::Playlist => "[Playlist]",
-                    };
-                    let mut spans = vec![
-                        Span::styled(format!("{tag:<11}"), Style::default().fg(theme.muted())),
-                        Span::styled(
-                            item.name().to_owned(),
-                            Style::default().fg(theme.foreground()),
-                        ),
-                    ];
-                    if !item.detail().is_empty() {
-                        spans.push(Span::styled(
-                            format!(" — {}", item.detail()),
-                            Style::default().fg(theme.muted()),
-                        ));
-                    }
-                    ListItem::new(Line::from(spans))
-                });
-                let list = List::new(items).highlight_symbol("› ").highlight_style(
-                    Style::default()
-                        .fg(theme.accent())
-                        .bg(theme.border())
-                        .add_modifier(Modifier::BOLD),
-                );
+                let items = page
+                    .items()
+                    .iter()
+                    .map(|item| catalog_list_item(item, theme));
+                let list = List::new(items)
+                    .highlight_symbol("› ")
+                    .highlight_style(catalog_highlight_style(theme));
                 let mut list_state = ListState::default().with_selected(Some(*selected));
                 frame.render_stateful_widget(list, list_area, &mut list_state);
             }
 
-            let help = if area.width >= 70 {
-                "j/k or ↑/↓ navigate · Enter open/play · / search · Esc back · q quit"
-            } else {
-                "j/k navigate · Enter open · / search · Esc back"
-            };
+            let help = browser.queue_status().map_or_else(
+                || {
+                    fit_hints(
+                        &[
+                            (6, "j/k"),
+                            (5, "Enter open/play"),
+                            (4, "Q add"),
+                            (3, "v queue"),
+                            (2, "/ search"),
+                            (1, "H home"),
+                            (7, "Esc back"),
+                        ],
+                        HINT_SEPARATOR,
+                        layout[2].width,
+                    )
+                },
+                str::to_owned,
+            );
             frame.render_widget(
                 Paragraph::new(help)
                     .style(Style::default().fg(theme.muted()))
@@ -762,7 +1119,7 @@ fn render_browser_message(
     area: Rect,
     message: &str,
     color: Color,
-    help: &str,
+    hints: &[(u8, &str)],
     theme: &Theme,
 ) {
     let centered = Layout::default()
@@ -777,7 +1134,8 @@ fn render_browser_message(
     frame.render_widget(
         Paragraph::new(Text::from(vec![
             Line::from(message).style(Style::default().fg(color).add_modifier(Modifier::BOLD)),
-            Line::from(help).style(Style::default().fg(theme.muted())),
+            Line::from(fit_hints(hints, HINT_SEPARATOR, centered.width))
+                .style(Style::default().fg(theme.muted())),
         ]))
         .alignment(Alignment::Center)
         .wrap(Wrap { trim: true }),
@@ -838,10 +1196,12 @@ fn render_metadata(
                 .fg(theme.accent())
                 .add_modifier(Modifier::BOLD),
         ),
-        Line::from(artists).style(Style::default().fg(theme.foreground())),
+        Line::from(format!("{artists}  [A artist]")).style(Style::default().fg(theme.foreground())),
     ];
     if !compact {
-        metadata.push(Line::from(album).style(Style::default().fg(theme.muted())));
+        metadata.push(
+            Line::from(format!("{album}  [b album]")).style(Style::default().fg(theme.muted())),
+        );
     }
     frame.render_widget(
         Paragraph::new(metadata)
@@ -892,6 +1252,32 @@ fn status_color_for_playback(playback: &crate::app::PlaybackState, theme: &Theme
         | crate::playback::PlaybackStatus::Stopped
         | crate::playback::PlaybackStatus::Unknown(_) => theme.muted(),
     }
+}
+
+/// The separator between key hints on a hint line.
+const HINT_SEPARATOR: &str = " · ";
+
+/// Joins `hints` in order into a line at most `width` display columns wide.
+/// Each hint has a priority: while the line is too wide, the hints with the
+/// lowest priority are dropped, so every hint shown is whole.
+fn fit_hints(hints: &[(u8, &str)], separator: &str, width: u16) -> String {
+    let mut priorities = hints
+        .iter()
+        .map(|(priority, _)| *priority)
+        .collect::<Vec<_>>();
+    priorities.sort_unstable();
+    priorities
+        .into_iter()
+        .map(|lowest| {
+            hints
+                .iter()
+                .filter(|(priority, _)| *priority >= lowest)
+                .map(|(_, hint)| *hint)
+                .collect::<Vec<_>>()
+                .join(separator)
+        })
+        .find(|line| Line::raw(line.as_str()).width() <= usize::from(width))
+        .unwrap_or_default()
 }
 
 fn format_duration(duration: std::time::Duration) -> String {
@@ -956,8 +1342,9 @@ mod tests {
         app::{AppEvent, ArtworkState},
         artwork::Artwork,
         browser::BrowserCommand,
-        catalog::{CatalogEvent, CatalogItem, CatalogItemKind, CatalogPage},
-        config::Config,
+        catalog::{CatalogEvent, CatalogItemKind, CatalogPage},
+        config::{Config, HomeSectionKind},
+        home::HomeUpdate,
         playback::{PlaybackSnapshot, PlaybackStatus, TrackMetadata},
     };
 
@@ -973,6 +1360,87 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn queue_management_shows_edit_controls_confirmation_and_read_only_fallback() {
+        use crate::queue::{QueueEntry, QueueSnapshot};
+        for (width, height) in [(60, 20), (110, 34)] {
+            let mut state = AppState::default();
+            state.browse(BrowserCommand::OpenQueue);
+            state.browser_mut().resolve(CatalogEvent::QueueLoaded {
+                request_id: 1,
+                result: Ok(QueueSnapshot {
+                    revision: "v1".into(),
+                    editable: true,
+                    context_count: 2,
+                    notice: None,
+                    entries: vec![QueueEntry {
+                        uri: "spotify:track:first".into(),
+                        name: "First track".into(),
+                        detail: "Artist".into(),
+                    }],
+                }),
+            });
+            let text = render_to_text(&state, width, height);
+            assert!(text.contains("First track"));
+            assert!(!text.contains("1 added tracks"));
+            assert!(text.contains("d remove"));
+            state.browse(BrowserCommand::ClearQueue);
+            assert!(
+                render_to_text(&state, width, height).contains("Clear added tracks? y confirm")
+            );
+            state.browse(BrowserCommand::CancelClearQueue);
+            state.browse(BrowserCommand::RefreshQueue);
+            state.browser_mut().resolve(CatalogEvent::QueueLoaded {
+                request_id: 2,
+                result: Ok(QueueSnapshot {
+                    revision: String::new(),
+                    editable: false,
+                    context_count: 0,
+                    notice: Some("Upgrade Spotifyd to edit".into()),
+                    entries: vec![],
+                }),
+            });
+            let text = render_to_text(&state, width, height);
+            assert!(text.contains("read-only"));
+            assert!(text.contains("Upgrade Spotifyd"));
+            assert!(!text.contains("d remove"));
+        }
+    }
+
+    #[test]
+    fn queue_feedback_is_visible_on_home_and_catalogue_at_multiple_sizes() {
+        for home in [true, false] {
+            let mut state = AppState::default();
+            if home {
+                state.browser_mut().apply(BrowserCommand::OpenHome);
+            } else {
+                state.browser_mut().apply(BrowserCommand::OpenSearch);
+                state.browser_mut().apply(BrowserCommand::Insert('x'));
+                state.browser_mut().apply(BrowserCommand::Submit);
+                state.browser_mut().resolve(CatalogEvent::Loaded {
+                    request_id: 1,
+                    page: CatalogPage::Search {
+                        query: "x".to_owned(),
+                        items: vec![],
+                    },
+                });
+            }
+            for result in [Ok(2), Err("No active device".to_owned())] {
+                state.browser_mut().resolve(CatalogEvent::QueueUpdated {
+                    name: "Album".to_owned(),
+                    result,
+                });
+                for (width, height) in [(60, 20), (100, 28), (160, 40)] {
+                    let text = render_to_text(&state, width, height);
+                    assert!(
+                        text.contains(state.browser().queue_status().unwrap()),
+                        "missing queue feedback at {width}x{height}: {text}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1126,8 +1594,8 @@ background = "#010203"
         let text = rendered_text(&terminal);
         for expected in [
             "Live track",
-            "Artist",
-            "Album",
+            "[A artist]",
+            "[b album]",
             "0:12 / 3:00",
             "75%",
             "play/pause",
@@ -1394,6 +1862,56 @@ background = "#010203"
     }
 
     #[test]
+    fn artist_page_renders_follow_pending_unfollow_and_error_at_common_widths() {
+        let mut state = AppState::default();
+        state
+            .browser_mut()
+            .open_current(crate::catalog::TrackDestination::Artist, Some("track"));
+        state.browser_mut().resolve(CatalogEvent::Loaded {
+            request_id: 1,
+            page: CatalogPage::Artist {
+                artist: CatalogItem::new(
+                    CatalogItemKind::Artist,
+                    "artist",
+                    "spotify:artist:artist",
+                    "Test Artist",
+                    "Artist",
+                    None,
+                ),
+                releases: vec![],
+                following: false,
+            },
+        });
+        for (width, height) in [(60, 20), (80, 24), (120, 30)] {
+            let text = render_to_text(&state, width, height);
+            assert!(text.contains("Test Artist"));
+            assert!(text.contains("f Follow"));
+        }
+        state
+            .browser_mut()
+            .apply(BrowserCommand::ToggleArtistFollow);
+        assert!(render_to_text(&state, 80, 24).contains("Updating follow status"));
+        state
+            .browser_mut()
+            .resolve(CatalogEvent::ArtistFollowUpdated {
+                id: "artist".to_owned(),
+                result: Ok(true),
+            });
+        assert!(render_to_text(&state, 80, 24).contains("Following · f Unfollow"));
+        state
+            .browser_mut()
+            .apply(BrowserCommand::ToggleArtistFollow);
+        state
+            .browser_mut()
+            .resolve(CatalogEvent::ArtistFollowUpdated {
+                id: "artist".to_owned(),
+                result: Err("Request failed".to_owned()),
+            });
+        let text = render_to_text(&state, 80, 24);
+        assert!(text.contains("Following · f Unfollow · Request failed"));
+    }
+
+    #[test]
     fn catalogue_page_renders_typed_navigable_results() {
         let mut state = AppState::default();
         state.browser_mut().apply(BrowserCommand::OpenSearch);
@@ -1453,5 +1971,310 @@ background = "#010203"
             .draw(|frame| render(frame, &state, theme.theme(), &mut artwork_renderer))
             .expect("test backend is infallible");
         assert!(!rendered_text(&narrow_terminal).contains("Loading artwork…"));
+    }
+
+    fn home_item(kind: CatalogItemKind, id: &str, name: &str, detail: &str) -> CatalogItem {
+        CatalogItem::new(
+            kind,
+            id,
+            format!("spotify:{}:{id}", kind.to_string().to_ascii_lowercase()),
+            name,
+            detail,
+            None,
+        )
+    }
+
+    fn home_state() -> AppState {
+        let mut state = AppState::default();
+        state.browser_mut().set_home_sections(&[
+            HomeSectionKind::RecentlyPlayed,
+            HomeSectionKind::NewReleases,
+            HomeSectionKind::Playlists,
+            HomeSectionKind::TopArtists,
+        ]);
+        state.browser_mut().apply(BrowserCommand::OpenHome);
+        state
+    }
+
+    fn render_to_text(state: &AppState, width: u16, height: u16) -> String {
+        let theme = Config::default();
+        let mut artwork_renderer =
+            ArtworkRenderer::halfblocks(theme.theme()).expect("renderer should start");
+        let mut terminal =
+            Terminal::new(TestBackend::new(width, height)).expect("test backend is infallible");
+        terminal
+            .draw(|frame| render(frame, state, theme.theme(), &mut artwork_renderer))
+            .expect("test backend is infallible");
+        rendered_text(&terminal)
+    }
+
+    #[test]
+    fn home_groups_items_under_headings_and_marks_the_selected_item() {
+        let mut state = home_state();
+        for (kind, item) in [
+            (
+                HomeSectionKind::RecentlyPlayed,
+                home_item(CatalogItemKind::Track, "t", "Solar", "Architects"),
+            ),
+            (
+                HomeSectionKind::NewReleases,
+                home_item(
+                    CatalogItemKind::Album,
+                    "a",
+                    "The Sky",
+                    "Architects • 2026-10-30",
+                ),
+            ),
+        ] {
+            state
+                .browser_mut()
+                .resolve(CatalogEvent::HomeUpdated(HomeUpdate {
+                    kind,
+                    items: vec![item],
+                    status: HomeSectionStatus::Ready,
+                }));
+        }
+        state.browser_mut().apply(BrowserCommand::Next);
+
+        let text = render_to_text(&state, 100, 28);
+
+        for expected in [
+            "Home",
+            "Jump back in",
+            "[Track]",
+            "Solar",
+            "New from artists you follow",
+            "› [Album]",
+            "The Sky — Architects • 2026-10-30",
+            "Your playlists · loading…",
+            "Connecting to spotifyd…",
+            "Esc player",
+        ] {
+            assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+        }
+    }
+
+    #[test]
+    fn home_shows_section_failures_and_empty_messages_in_place() {
+        let mut state = home_state();
+        state
+            .browser_mut()
+            .resolve(CatalogEvent::HomeUpdated(HomeUpdate {
+                kind: HomeSectionKind::RecentlyPlayed,
+                items: Vec::new(),
+                status: HomeSectionStatus::Notice("quota exceeded".to_owned()),
+            }));
+        state
+            .browser_mut()
+            .resolve(CatalogEvent::HomeUpdated(HomeUpdate {
+                kind: HomeSectionKind::NewReleases,
+                items: Vec::new(),
+                status: HomeSectionStatus::Ready,
+            }));
+
+        let text = render_to_text(&state, 100, 28);
+
+        assert!(text.contains("quota exceeded"), "{text}");
+        assert!(
+            text.contains("No recent releases from artists you follow"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn home_keeps_the_current_track_in_view() {
+        let mut state = home_state();
+        state.reduce(AppEvent::PlaybackUpdated {
+            snapshot: PlaybackSnapshot {
+                track: TrackMetadata {
+                    track_id: Some("track".to_owned()),
+                    title: Some("Solar".to_owned()),
+                    artists: vec!["Architects".to_owned()],
+                    album: None,
+                    art_url: None,
+                    duration: None,
+                },
+                status: PlaybackStatus::Playing,
+                position: Duration::ZERO,
+                volume: 0.5,
+            },
+            observed_at: Instant::now(),
+        });
+
+        let text = render_to_text(&state, 100, 28);
+
+        assert!(text.contains("PLAYING · Solar — Architects"), "{text}");
+    }
+
+    #[test]
+    fn home_fits_a_small_terminal_without_panicking() {
+        let text = render_to_text(&home_state(), 40, 12);
+
+        assert!(text.contains("Home"), "{text}");
+    }
+
+    /// The rendered row that contains `marker`, without borders or padding.
+    fn row_with<'a>(text: &'a str, marker: &str) -> &'a str {
+        text.lines()
+            .find(|line| line.contains(marker))
+            .map_or("", |line| {
+                line.trim_matches(|character: char| character == '│' || character.is_whitespace())
+            })
+    }
+
+    fn playing_state() -> AppState {
+        let mut state = AppState::default();
+        state.reduce(AppEvent::PlaybackUpdated {
+            snapshot: PlaybackSnapshot {
+                status: PlaybackStatus::Playing,
+                track: TrackMetadata {
+                    track_id: Some("spotify:track:one".to_owned()),
+                    title: Some("Live track".to_owned()),
+                    artists: vec!["Artist".to_owned()],
+                    album: Some("Album".to_owned()),
+                    duration: Some(Duration::from_secs(180)),
+                    art_url: None,
+                },
+                position: Duration::from_secs(12),
+                volume: 0.5,
+            },
+            observed_at: Instant::now(),
+        });
+        state
+    }
+
+    #[test]
+    fn player_key_hints_fit_the_hint_line_at_every_width() {
+        let state = playing_state();
+        for (width, height, expected) in [
+            (
+                80,
+                24,
+                "v queue · / search · A artist · b album · Space play/pause · q quit",
+            ),
+            (44, 16, "v queue · / search · A artist · q quit"),
+            (60, 20, "v queue · / search · A artist · b album · q quit"),
+            (
+                86,
+                24,
+                "v queue · / search · A artist · b album · Space play/pause · p/n track · q quit",
+            ),
+            (
+                100,
+                30,
+                "v queue · / search · H home · A artist · b album · Space play/pause · p/n track · q quit",
+            ),
+        ] {
+            let text = render_to_text(&state, width, height);
+            assert_eq!(
+                row_with(&text, "v queue"),
+                expected,
+                "player hints at {width}x{height}:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_and_onboarding_key_hints_stay_whole_in_a_small_terminal() {
+        use crate::queue::{QueueEntry, QueueSnapshot};
+
+        let mut home = home_state();
+        home.reduce(AppEvent::PlaybackDisconnected);
+        let mut page = AppState::default();
+        page.browser_mut().apply(BrowserCommand::OpenSearch);
+        page.browser_mut().apply(BrowserCommand::Insert('x'));
+        page.browser_mut().apply(BrowserCommand::Submit);
+        page.browser_mut().resolve(CatalogEvent::Loaded {
+            request_id: 1,
+            page: CatalogPage::Search {
+                query: "x".to_owned(),
+                items: vec![],
+            },
+        });
+        let mut error = AppState::default();
+        error.browser_mut().apply(BrowserCommand::OpenSearch);
+        error.browser_mut().apply(BrowserCommand::Insert('x'));
+        error.browser_mut().apply(BrowserCommand::Submit);
+        error.browser_mut().resolve(CatalogEvent::Failed {
+            request_id: 1,
+            message: "Search failed".to_owned(),
+        });
+        let mut queue = AppState::default();
+        queue.browse(BrowserCommand::OpenQueue);
+        queue.browser_mut().resolve(CatalogEvent::QueueLoaded {
+            request_id: 1,
+            result: Ok(QueueSnapshot {
+                revision: "v1".into(),
+                editable: true,
+                context_count: 0,
+                notice: None,
+                entries: vec![QueueEntry {
+                    uri: "spotify:track:first".into(),
+                    name: "First track".into(),
+                    detail: "Artist".into(),
+                }],
+            }),
+        });
+
+        for (state, marker, expected) in [
+            (&home, "Esc player", "j/k · Enter open/play · Esc player"),
+            (
+                &page,
+                "Esc back",
+                "j/k · Enter open/play · Q add · Esc back",
+            ),
+            (&error, "Esc back", "Esc back · / new search · q quit"),
+            (&queue, "j/k select", "j/k select · d remove · J/K move"),
+            (&queue, "Esc back", "R refresh · Space pause · Esc back"),
+        ] {
+            let text = render_to_text(state, 44, 16);
+            assert_eq!(row_with(&text, marker), expected, "at 44x16:\n{text}");
+        }
+
+        let config = Config::default();
+        let path = std::path::PathBuf::from("/tmp/spotify-tui/config.toml");
+        let redirect_uri = "http://127.0.0.1:8989/callback".to_owned();
+        for (state, width, height, marker, expected) in [
+            (
+                OnboardingState::authorize(
+                    path.clone(),
+                    "client-id".to_owned(),
+                    redirect_uri.clone(),
+                    None,
+                ),
+                44,
+                16,
+                "Enter open Spotify",
+                "Enter open Spotify · q quit",
+            ),
+            (
+                OnboardingState::edit_client_id(path, String::new(), redirect_uri),
+                54,
+                20,
+                "Enter save",
+                "Enter save & continue  ·  Esc quit",
+            ),
+        ] {
+            let mut terminal =
+                Terminal::new(TestBackend::new(width, height)).expect("test backend is infallible");
+            terminal
+                .draw(|frame| render_onboarding(frame, &state, config.theme()))
+                .expect("test backend is infallible");
+            let text = rendered_text(&terminal);
+            assert_eq!(
+                row_with(&text, marker),
+                expected,
+                "onboarding at {width}x{height}:\n{text}"
+            );
+        }
+    }
+    #[test]
+    fn key_hints_drop_the_lowest_priority_first_and_keep_their_order() {
+        let hints = [(2, "a b"), (1, "c d"), (3, "e f")];
+        // "·" is two bytes but one column, so the full line is 15 columns.
+        assert_eq!(fit_hints(&hints, HINT_SEPARATOR, 15), "a b · c d · e f");
+        assert_eq!(fit_hints(&hints, HINT_SEPARATOR, 14), "a b · e f");
+        assert_eq!(fit_hints(&hints, HINT_SEPARATOR, 8), "e f");
+        assert_eq!(fit_hints(&hints, HINT_SEPARATOR, 2), "");
     }
 }

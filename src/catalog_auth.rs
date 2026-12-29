@@ -15,15 +15,18 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use url::Url;
 
-use crate::config::SpotifyApiConfig;
+use crate::{
+    config::SpotifyApiConfig,
+    spotify_endpoints::{EndpointError, SpotifyEndpoints},
+};
 
-const AUTHORIZE_URL: &str = "https://accounts.spotify.com/authorize";
-const TOKEN_URL: &str = "https://accounts.spotify.com/api/token";
 const AUTH_TIMEOUT: Duration = Duration::from_secs(300);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const EXPIRY_MARGIN: Duration = Duration::from_secs(30);
-const AUTHORIZATION_SCOPES: &str = "user-modify-playback-state";
-const AUTHORIZATION_VERSION: u32 = 2;
+const AUTHORIZATION_SCOPES: &str = "user-modify-playback-state user-read-playback-state user-read-recently-played \
+    user-top-read user-follow-read user-follow-modify playlist-read-private";
+const AUTHORIZATION_VERSION: u32 = 5;
+const HOME_CACHE_FILE: &str = "home-cache.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StoredToken {
@@ -114,12 +117,21 @@ fn authenticate_with(
     let token = exchange_code(config, &code, &request.verifier, &agent)?;
     let path = token_cache_path(config)?;
     save_token(&path, &token)?;
+    // A new sign-in may be a different account, so its home must not show the old one's.
+    let _ = fs::remove_file(path.with_file_name(HOME_CACHE_FILE));
     Ok(path)
 }
 
+pub(crate) fn home_cache_path(config: &SpotifyApiConfig) -> Result<PathBuf, CatalogAuthError> {
+    Ok(token_cache_path(config)?.with_file_name(HOME_CACHE_FILE))
+}
+
 pub(crate) fn spotify_agent() -> ureq::Agent {
+    // An invalid override is reported by the request that needs it.
+    let https_only =
+        !SpotifyEndpoints::from_environment().is_ok_and(|endpoints| endpoints.allows_plain_http());
     let config = ureq::Agent::config_builder()
-        .https_only(true)
+        .https_only(https_only)
         .timeout_global(Some(HTTP_TIMEOUT))
         .user_agent(concat!("spotify-tui/", env!("CARGO_PKG_VERSION")))
         .build();
@@ -152,8 +164,9 @@ pub(crate) fn refresh_token(
     current: &StoredToken,
     agent: &ureq::Agent,
 ) -> Result<StoredToken, CatalogAuthError> {
+    let token_url = SpotifyEndpoints::from_environment()?.token_url();
     let mut response = agent
-        .post(TOKEN_URL)
+        .post(token_url.as_str())
         .send_form([
             ("grant_type", "refresh_token"),
             ("refresh_token", current.refresh_token.as_str()),
@@ -186,8 +199,8 @@ fn authorization_request(
 ) -> Result<AuthorizationRequest, CatalogAuthError> {
     let verifier = random_urlsafe(32)?;
     let state = random_urlsafe(24)?;
-    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-    let mut url = Url::parse(AUTHORIZE_URL).expect("Spotify authorization URL is valid");
+    let challenge = code_challenge(&verifier);
+    let mut url = SpotifyEndpoints::from_environment()?.authorize_url();
     url.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", config.client_id())
@@ -201,6 +214,10 @@ fn authorization_request(
         verifier,
         state,
     })
+}
+
+fn code_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
 fn random_urlsafe(byte_count: usize) -> Result<String, CatalogAuthError> {
@@ -329,8 +346,9 @@ fn exchange_code(
     verifier: &str,
     agent: &ureq::Agent,
 ) -> Result<StoredToken, CatalogAuthError> {
+    let token_url = SpotifyEndpoints::from_environment()?.token_url();
     let mut response = agent
-        .post(TOKEN_URL)
+        .post(token_url.as_str())
         .send_form([
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -387,11 +405,20 @@ fn token_cache_path(config: &SpotifyApiConfig) -> Result<PathBuf, CatalogAuthErr
 }
 
 fn save_token(path: &Path, token: &StoredToken) -> Result<(), CatalogAuthError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|source| CatalogAuthError::WriteToken {
+    let contents =
+        serde_json::to_vec(token).map_err(|source| CatalogAuthError::SerializeToken {
             path: path.to_owned(),
             source,
         })?;
+    write_private_file(path, &contents).map_err(|source| CatalogAuthError::WriteToken {
+        path: path.to_owned(),
+        source,
+    })
+}
+
+pub(crate) fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
     }
     let mut options = fs::OpenOptions::new();
     options.create(true).truncate(true).write(true);
@@ -400,25 +427,12 @@ fn save_token(path: &Path, token: &StoredToken) -> Result<(), CatalogAuthError> 
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options
-        .open(path)
-        .map_err(|source| CatalogAuthError::WriteToken {
-            path: path.to_owned(),
-            source,
-        })?;
-    serde_json::to_writer(&file, token).map_err(|source| CatalogAuthError::SerializeToken {
-        path: path.to_owned(),
-        source,
-    })?;
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
-            CatalogAuthError::WriteToken {
-                path: path.to_owned(),
-                source,
-            }
-        })?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     }
     Ok(())
 }
@@ -473,6 +487,8 @@ fn launch_browser(_url: &str) -> io::Result<()> {
 
 #[derive(Debug, Error)]
 pub enum CatalogAuthError {
+    #[error(transparent)]
+    Endpoint(#[from] EndpointError),
     #[error("invalid Spotify API redirect URI '{0}'")]
     InvalidRedirectUri(String),
     #[error("could not generate secure OAuth state: {0}")]
@@ -613,10 +629,22 @@ token_cache = {token_cache:?}
         assert!(parameters.contains_key("code_challenge"));
         assert_eq!(
             parameters.get("scope").map(|value| value.as_ref()),
-            Some("user-modify-playback-state")
+            Some(
+                "user-modify-playback-state user-read-playback-state user-read-recently-played user-top-read \
+                 user-follow-read user-follow-modify playlist-read-private"
+            )
         );
         assert!(!parameters.contains_key("client_secret"));
         assert!(request.verifier.len() >= 43);
+    }
+
+    #[test]
+    fn pkce_s256_challenge_matches_rfc_7636_vector() {
+        // RFC 7636 Appendix B: the S256 challenge for this verifier is fixed.
+        assert_eq!(
+            code_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
     }
 
     #[test]
@@ -707,6 +735,29 @@ token_cache = {token_cache:?}
         ));
         assert!(!is_authenticated(&replacement).expect("mismatch should require authentication"));
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn tokens_without_artist_follow_permission_require_a_new_sign_in() {
+        let unique = NEXT_TOKEN_PATH.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!(
+            "spotify-tui-outdated-scope-token-{}-{unique}.json",
+            std::process::id()
+        ));
+        let config = api_config_with_cache("client-id", &path);
+        let token = StoredToken {
+            access_token: "access".to_owned(),
+            refresh_token: "refresh".to_owned(),
+            expires_at: u64::MAX,
+            authorization_version: 3,
+            client_id: config.client_id().to_owned(),
+        };
+
+        save_token(&path, &token).expect("token cache should be written");
+        let authenticated = is_authenticated(&config).expect("outdated scopes should re-prompt");
+        let _ = fs::remove_file(path);
+
+        assert!(!authenticated);
     }
 
     #[test]

@@ -1,4 +1,7 @@
+use crate::local_control::LocalControlPlaybackSource;
+use crate::queue::{QueueEdit, QueueEntry, QueueSnapshot};
 use std::{
+    collections::HashSet,
     fmt, io,
     sync::{
         Arc,
@@ -9,23 +12,31 @@ use std::{
     thread::JoinHandle,
 };
 
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
 use crate::{
     catalog_auth::{
-        CatalogAuthError, StoredToken, authenticate_from_tui, load_token, refresh_token,
-        spotify_agent,
+        CatalogAuthError, StoredToken, authenticate_from_tui, home_cache_path, load_token,
+        refresh_token, spotify_agent,
     },
-    config::SpotifyApiConfig,
+    config::{HomeConfig, SpotifyApiConfig, TopArtistsRange},
+    home::{HomeData, HomeRelease, HomeStep, HomeUpdate, HomeWorker, parse_release_day, unix_now},
+    spotify_endpoints::SpotifyEndpoints,
+    spotifyd_device,
 };
 
-const API_BASE_URL: &str = "https://api.spotify.com/v1/";
 const SEARCH_LIMIT: &str = "8";
+const RECENTLY_PLAYED_FETCH_LIMIT: &str = "50";
+const RECENTLY_PLAYED_SECTION_LIMIT: usize = 10;
+const PLAYLISTS_LIMIT: &str = "20";
+const TOP_ARTISTS_LIMIT: &str = "10";
+const FOLLOWED_ARTISTS_PAGE_LIMIT: &str = "50";
+const RELEASES_PER_GROUP: &str = "3";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CatalogItemKind {
     Artist,
     Album,
@@ -44,7 +55,7 @@ impl fmt::Display for CatalogItemKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogItem {
     kind: CatalogItemKind,
     id: String,
@@ -105,9 +116,13 @@ impl CatalogItem {
     }
 
     pub fn playback(&self) -> CatalogPlayback {
+        let context_uri = match self.kind {
+            CatalogItemKind::Playlist => Some(self.uri.clone()),
+            _ => self.playback_context_uri.clone(),
+        };
         CatalogPlayback {
             uri: self.uri.clone(),
-            context_uri: self.playback_context_uri.clone(),
+            context_uri,
         }
     }
 }
@@ -137,6 +152,7 @@ pub enum CatalogPage {
     Artist {
         artist: CatalogItem,
         releases: Vec<CatalogItem>,
+        following: bool,
     },
     Album {
         album: CatalogItem,
@@ -174,7 +190,9 @@ impl CatalogPage {
     pub fn artwork_url(&self, selected: usize) -> Option<&str> {
         match self {
             Self::Search { items, .. } => items.get(selected).and_then(CatalogItem::image_url),
-            Self::Artist { artist, releases } => releases
+            Self::Artist {
+                artist, releases, ..
+            } => releases
                 .get(selected)
                 .and_then(CatalogItem::image_url)
                 .or_else(|| artist.image_url()),
@@ -197,9 +215,19 @@ impl CatalogPage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackDestination {
+    Album,
+    Artist,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogRequest {
     Search(String),
+    Track {
+        id: String,
+        destination: TrackDestination,
+    },
     Artist(String),
     Album(String),
 }
@@ -207,9 +235,33 @@ pub enum CatalogRequest {
 pub trait CatalogSource {
     fn fetch(&mut self, request: &CatalogRequest) -> Result<CatalogPage, CatalogError>;
 
+    fn manage_queue(&mut self, _edit: Option<QueueEdit>) -> Result<QueueSnapshot, CatalogError> {
+        Err(CatalogError::Unavailable(
+            "Queue management is unavailable".into(),
+        ))
+    }
+
     fn play(&mut self, _playback: &CatalogPlayback) -> Result<(), CatalogError> {
         Err(CatalogError::Unavailable(
             "catalogue playback is unavailable".to_owned(),
+        ))
+    }
+
+    fn queue(&mut self, _item: &CatalogItem) -> Result<usize, CatalogError> {
+        Err(CatalogError::Unavailable(
+            "queueing is unavailable".to_owned(),
+        ))
+    }
+
+    fn follow_artist(&mut self, _id: &str, _following: bool) -> Result<(), CatalogError> {
+        Err(CatalogError::Unavailable(
+            "artist following is unavailable".to_owned(),
+        ))
+    }
+
+    fn home_step(&mut self, _step: &HomeStep) -> Result<HomeData, CatalogError> {
+        Err(CatalogError::Unavailable(
+            "the catalogue home is unavailable".to_owned(),
         ))
     }
 }
@@ -252,6 +304,16 @@ impl SpotifyCatalogSource {
         Ok(normalize_search(query, response))
     }
 
+    fn track_destination(
+        &mut self,
+        id: &str,
+        destination: TrackDestination,
+    ) -> Result<CatalogPage, CatalogError> {
+        let track: TrackWire = self.get_json(api_url(&format!("tracks/{id}"))?)?;
+        let request = track.destination(destination)?;
+        self.fetch(&request)
+    }
+
     fn artist(&mut self, id: &str) -> Result<CatalogPage, CatalogError> {
         let artist: ArtistWire = self.get_json(api_url(&format!("artists/{id}"))?)?;
         let mut albums_url = api_url(&format!("artists/{id}/albums"))?;
@@ -263,14 +325,26 @@ impl SpotifyCatalogSource {
         let artist = artist.into_item().ok_or_else(|| {
             CatalogError::InvalidResponse("artist has no playable URI".to_owned())
         })?;
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = HashSet::new();
         let releases = albums
             .items
             .into_iter()
             .filter_map(AlbumWire::into_item)
             .filter(|album| seen.insert(album.id.clone()))
             .collect();
-        Ok(CatalogPage::Artist { artist, releases })
+        let mut url = api_url("me/following/contains")?;
+        url.query_pairs_mut()
+            .append_pair("type", "artist")
+            .append_pair("ids", id);
+        let following: Vec<bool> = self.get_json(url)?;
+        let following = following.first().copied().ok_or_else(|| {
+            CatalogError::InvalidResponse("artist follow status is missing".to_owned())
+        })?;
+        Ok(CatalogPage::Artist {
+            artist,
+            releases,
+            following,
+        })
     }
 
     fn album(&mut self, id: &str) -> Result<CatalogPage, CatalogError> {
@@ -290,21 +364,159 @@ impl SpotifyCatalogSource {
         Ok(CatalogPage::Album { album, tracks })
     }
 
+    fn recently_played(&mut self) -> Result<HomeData, CatalogError> {
+        let mut url = api_url("me/player/recently-played")?;
+        url.query_pairs_mut()
+            .append_pair("limit", RECENTLY_PLAYED_FETCH_LIMIT);
+        let response: Page<PlayHistoryWire> = self.get_json(url)?;
+        Ok(HomeData::Items(normalize_recently_played(response)))
+    }
+
+    fn playlists(&mut self) -> Result<HomeData, CatalogError> {
+        let mut url = api_url("me/playlists")?;
+        url.query_pairs_mut().append_pair("limit", PLAYLISTS_LIMIT);
+        let response: Page<Option<PlaylistWire>> = self.get_json(url)?;
+        Ok(HomeData::Items(
+            response
+                .items
+                .into_iter()
+                .flatten()
+                .filter_map(PlaylistWire::into_item)
+                .collect(),
+        ))
+    }
+
+    fn top_artists(&mut self, range: TopArtistsRange) -> Result<HomeData, CatalogError> {
+        let mut url = api_url("me/top/artists")?;
+        url.query_pairs_mut()
+            .append_pair("limit", TOP_ARTISTS_LIMIT)
+            .append_pair("time_range", range.as_query());
+        let response: Page<ArtistWire> = self.get_json(url)?;
+        Ok(HomeData::Items(
+            response
+                .items
+                .into_iter()
+                .filter_map(ArtistWire::into_item)
+                .collect(),
+        ))
+    }
+
+    fn followed_artists(&mut self, after: Option<&str>) -> Result<HomeData, CatalogError> {
+        let mut url = api_url("me/following")?;
+        url.query_pairs_mut()
+            .append_pair("type", "artist")
+            .append_pair("limit", FOLLOWED_ARTISTS_PAGE_LIMIT);
+        if let Some(after) = after {
+            url.query_pairs_mut().append_pair("after", after);
+        }
+        let response: FollowedArtistsResponse = self.get_json(url)?;
+        Ok(normalize_followed_artists(response))
+    }
+
+    // Spotify groups a combined album,single response by type, so a small limit
+    // would hide an artist's new single behind their older albums.
+    fn artist_releases(&mut self, id: &str) -> Result<HomeData, CatalogError> {
+        let mut releases = Vec::new();
+        for group in ["album", "single"] {
+            let mut url = api_url(&format!("artists/{id}/albums"))?;
+            url.query_pairs_mut()
+                .append_pair("include_groups", group)
+                .append_pair("limit", RELEASES_PER_GROUP);
+            let albums: Page<AlbumWire> = self.get_json(url)?;
+            releases.extend(albums.items.into_iter().filter_map(AlbumWire::into_release));
+        }
+        Ok(HomeData::Releases(releases))
+    }
+
     fn play(&mut self, playback: &CatalogPlayback) -> Result<(), CatalogError> {
         if self.token.needs_refresh() {
             self.refresh_or_authenticate()?;
         }
 
-        match request_playback(&self.agent, playback, self.token.access_token()) {
+        play_on_spotifyd(&spotifyd_device::device_id(), |device_id| {
+            self.request_play(playback, device_id)
+        })
+    }
+
+    fn web_queue(&mut self) -> Result<Vec<QueueEntry>, CatalogError> {
+        #[derive(Deserialize)]
+        struct Response {
+            queue: Vec<Option<TrackWire>>,
+        }
+        let response: Response = self.get_json(api_url("me/player/queue")?)?;
+        Ok(response
+            .queue
+            .into_iter()
+            .flatten()
+            .filter_map(|track| {
+                Some(QueueEntry {
+                    uri: track.uri?,
+                    name: track.name?,
+                    detail: names(&track.artists),
+                })
+            })
+            .collect())
+    }
+
+    fn queue_track(&mut self, uri: &str) -> Result<(), CatalogError> {
+        if self.token.needs_refresh() {
+            self.refresh_or_authenticate()?;
+        }
+        let url = queue_url(uri, &spotifyd_device::device_id())?;
+        match request_queue(&self.agent, &url, self.token.access_token()) {
             Err(ureq::Error::StatusCode(401)) => {
                 self.refresh_or_authenticate()?;
-                request_playback(&self.agent, playback, self.token.access_token())
-                    .map_err(CatalogError::from_playback_http)?;
+                request_queue(&self.agent, &url, self.token.access_token())
+                    .map_err(CatalogError::from_http)
+            }
+            result => result.map_err(CatalogError::from_http),
+        }
+    }
+
+    fn album_queue_tracks(&mut self, id: &str) -> Result<Vec<String>, CatalogError> {
+        album_queue_tracks(|offset| {
+            let mut url = api_url(&format!("albums/{id}/tracks"))?;
+            url.query_pairs_mut()
+                .append_pair("limit", "50")
+                .append_pair("offset", &offset.to_string());
+            self.get_json(url)
+        })
+    }
+
+    fn request_play(
+        &mut self,
+        playback: &CatalogPlayback,
+        device_id: Option<&str>,
+    ) -> Result<(), CatalogError> {
+        let url = api_url("me/player/play")?;
+        match request_playback(
+            &self.agent,
+            &url,
+            playback,
+            device_id,
+            self.token.access_token(),
+        ) {
+            Err(ureq::Error::StatusCode(401)) => {
+                self.refresh_or_authenticate()?;
+                request_playback(
+                    &self.agent,
+                    &url,
+                    playback,
+                    device_id,
+                    self.token.access_token(),
+                )
+                .map_err(CatalogError::from_playback_http)?;
             }
             Err(ureq::Error::StatusCode(403)) => {
                 self.authenticate()?;
-                request_playback(&self.agent, playback, self.token.access_token())
-                    .map_err(CatalogError::from_playback_http)?;
+                request_playback(
+                    &self.agent,
+                    &url,
+                    playback,
+                    device_id,
+                    self.token.access_token(),
+                )
+                .map_err(CatalogError::from_playback_http)?;
             }
             result => {
                 result.map_err(CatalogError::from_playback_http)?;
@@ -351,6 +563,7 @@ impl CatalogSource for SpotifyCatalogSource {
     fn fetch(&mut self, request: &CatalogRequest) -> Result<CatalogPage, CatalogError> {
         match request {
             CatalogRequest::Search(query) => self.search(query),
+            CatalogRequest::Track { id, destination } => self.track_destination(id, *destination),
             CatalogRequest::Artist(id) => self.artist(id),
             CatalogRequest::Album(id) => self.album(id),
         }
@@ -359,6 +572,107 @@ impl CatalogSource for SpotifyCatalogSource {
     fn play(&mut self, playback: &CatalogPlayback) -> Result<(), CatalogError> {
         SpotifyCatalogSource::play(self, playback)
     }
+
+    fn manage_queue(&mut self, edit: Option<QueueEdit>) -> Result<QueueSnapshot, CatalogError> {
+        let editing = edit.is_some();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| CatalogError::Unavailable(error.to_string()))?;
+        let local = runtime.block_on(async {
+            LocalControlPlaybackSource::connect()
+                .await?
+                .queue(edit)
+                .await
+        });
+        match local {
+            Ok(mut snapshot) => {
+                // Names are optional enrichment; an API outage must not turn an
+                // acknowledged local edit into a reported failure.
+                if let Ok(entries) = self.web_queue() {
+                    for entry in &mut snapshot.entries {
+                        if let Some(metadata) = entries.iter().find(|m| m.uri == entry.uri) {
+                            entry.name.clone_from(&metadata.name);
+                            entry.detail.clone_from(&metadata.detail);
+                        }
+                    }
+                }
+                Ok(snapshot)
+            }
+            Err(error) if editing => Err(CatalogError::Unavailable(format!("{error}. Press R to reload before trying another edit."))),
+            Err(_) => Ok(QueueSnapshot {
+                revision: String::new(), entries: self.web_queue()?, editable: false, context_count: 0,
+                notice: Some("Read-only Spotify queue. Editing requires updated Spotifyd with local_control, active on this device. Upgrade/start Spotifyd, then press R.".into()),
+            }),
+        }
+    }
+
+    fn queue(&mut self, item: &CatalogItem) -> Result<usize, CatalogError> {
+        let uris = match item.kind() {
+            CatalogItemKind::Track => vec![item.uri().to_owned()],
+            CatalogItemKind::Album => self.album_queue_tracks(item.id())?,
+            _ => {
+                return Err(CatalogError::InvalidRequest(
+                    "Select a track or album.".to_owned(),
+                ));
+            }
+        };
+        queue_tracks(&uris, |uri| self.queue_track(uri))
+    }
+
+    fn follow_artist(&mut self, id: &str, following: bool) -> Result<(), CatalogError> {
+        if self.token.needs_refresh() {
+            self.refresh_or_authenticate()?;
+        }
+        let url = artist_follow_url(id)?;
+        match request_artist_follow(&self.agent, &url, following, self.token.access_token()) {
+            Err(ureq::Error::StatusCode(401)) => {
+                self.refresh_or_authenticate()?;
+                request_artist_follow(&self.agent, &url, following, self.token.access_token())
+                    .map_err(CatalogError::from_http)
+            }
+            result => result.map_err(CatalogError::from_http),
+        }
+    }
+
+    fn home_step(&mut self, step: &HomeStep) -> Result<HomeData, CatalogError> {
+        match step {
+            HomeStep::RecentlyPlayed => self.recently_played(),
+            HomeStep::Playlists => self.playlists(),
+            HomeStep::TopArtists(range) => self.top_artists(*range),
+            HomeStep::FollowedArtists { after } => self.followed_artists(after.as_deref()),
+            HomeStep::ArtistReleases(id) => self.artist_releases(id),
+        }
+    }
+}
+
+fn artist_follow_url(id: &str) -> Result<Url, CatalogError> {
+    let mut url = api_url("me/following")?;
+    url.query_pairs_mut()
+        .append_pair("type", "artist")
+        .append_pair("ids", id);
+    Ok(url)
+}
+
+fn request_artist_follow(
+    agent: &ureq::Agent,
+    url: &Url,
+    following: bool,
+    access_token: &str,
+) -> Result<(), ureq::Error> {
+    let authorization = format!("Bearer {access_token}");
+    if following {
+        agent
+            .put(url.as_str())
+            .header("Authorization", authorization)
+            .send_empty()?;
+    } else {
+        agent
+            .delete(url.as_str())
+            .header("Authorization", authorization)
+            .call()?;
+    }
+    Ok(())
 }
 
 fn request_json<T: DeserializeOwned>(
@@ -374,54 +688,171 @@ fn request_json<T: DeserializeOwned>(
     response.body_mut().read_json()
 }
 
+// Without a device ID Spotify only reaches a device it already considers active.
+// Local activation does not make Spotifyd one, but naming it works even while
+// idle. A missing device falls back to whichever one is active, because the ID
+// is derived locally and may not match a Spotifyd configured elsewhere.
+fn play_on_spotifyd(
+    device_id: &str,
+    mut request: impl FnMut(Option<&str>) -> Result<(), CatalogError>,
+) -> Result<(), CatalogError> {
+    match request(Some(device_id)) {
+        Err(CatalogError::PlaybackUnavailable) => request(None),
+        result => result,
+    }
+}
+
 fn request_playback(
     agent: &ureq::Agent,
+    url: &Url,
     playback: &CatalogPlayback,
+    device_id: Option<&str>,
     access_token: &str,
 ) -> Result<(), ureq::Error> {
     let authorization = format!("Bearer {access_token}");
     let body = playback_body(playback);
-    agent
-        .put("https://api.spotify.com/v1/me/player/play")
-        .header("Authorization", authorization)
-        .send_json(&body)?;
+    let mut request = agent
+        .put(url.as_str())
+        .header("Authorization", authorization);
+    if let Some(device_id) = device_id {
+        request = request.query("device_id", device_id);
+    }
+    request.send_json(&body)?;
     Ok(())
 }
 
+#[derive(Deserialize)]
+struct QueueTracksPage {
+    items: Vec<QueueTrack>,
+    next: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct QueueTrack {
+    uri: Option<String>,
+}
+
+fn album_queue_tracks(
+    mut fetch: impl FnMut(usize) -> Result<QueueTracksPage, CatalogError>,
+) -> Result<Vec<String>, CatalogError> {
+    let mut offset = 0;
+    let mut uris = Vec::new();
+    loop {
+        let page = fetch(offset)?;
+        uris.extend(page.items.into_iter().filter_map(|track| track.uri));
+        if page.next.is_none() {
+            return Ok(uris);
+        }
+        offset += 50;
+    }
+}
+
+fn queue_url(uri: &str, device_id: &str) -> Result<Url, CatalogError> {
+    let mut url = api_url("me/player/queue")?;
+    url.query_pairs_mut()
+        .append_pair("uri", uri)
+        .append_pair("device_id", device_id);
+    Ok(url)
+}
+
+fn request_queue(agent: &ureq::Agent, url: &Url, access_token: &str) -> Result<(), ureq::Error> {
+    agent
+        .post(url.as_str())
+        .header("Authorization", format!("Bearer {access_token}"))
+        .send_empty()?;
+    Ok(())
+}
+
+fn queue_tracks(
+    uris: &[String],
+    mut enqueue: impl FnMut(&str) -> Result<(), CatalogError>,
+) -> Result<usize, CatalogError> {
+    if uris.is_empty() {
+        return Err(CatalogError::Unavailable(
+            "No playable tracks to queue.".to_owned(),
+        ));
+    }
+    for (index, uri) in uris.iter().enumerate() {
+        if let Err(error) = enqueue(uri) {
+            return Err(CatalogError::Unavailable(format!(
+                "Added {index}/{} tracks; {error}. Start playback on Spotifyd if no device is active. Retrying adds duplicates of tracks already queued.",
+                uris.len()
+            )));
+        }
+    }
+    Ok(uris.len())
+}
+
 fn playback_body(playback: &CatalogPlayback) -> serde_json::Value {
-    playback.context_uri().map_or_else(
-        || serde_json::json!({ "uris": [playback.uri()] }),
-        |context_uri| {
-            serde_json::json!({
-                "context_uri": context_uri,
-                "offset": { "uri": playback.uri() },
-                "position_ms": 0
-            })
-        },
-    )
+    match playback.context_uri() {
+        None => serde_json::json!({ "uris": [playback.uri()] }),
+        Some(context_uri) if context_uri == playback.uri() => {
+            serde_json::json!({ "context_uri": context_uri, "position_ms": 0 })
+        }
+        Some(context_uri) => serde_json::json!({
+            "context_uri": context_uri,
+            "offset": { "uri": playback.uri() },
+            "position_ms": 0
+        }),
+    }
 }
 
 fn api_url(path: &str) -> Result<Url, CatalogError> {
-    Url::parse(API_BASE_URL)
-        .expect("Spotify API base URL is valid")
-        .join(path)
+    SpotifyEndpoints::from_environment()
+        .map_err(|error| CatalogError::InvalidRequest(error.to_string()))?
+        .api(path)
         .map_err(|error| CatalogError::InvalidRequest(error.to_string()))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CatalogEvent {
-    Loaded { request_id: u64, page: CatalogPage },
-    Failed { request_id: u64, message: String },
-    PlaybackFailed { message: String },
-    PlaybackFallback { playback: CatalogPlayback },
+    QueueLoaded {
+        request_id: u64,
+        result: Result<QueueSnapshot, String>,
+    },
+    QueueUpdated {
+        name: String,
+        result: Result<usize, String>,
+    },
+    ArtistFollowUpdated {
+        id: String,
+        result: Result<bool, String>,
+    },
+    Loaded {
+        request_id: u64,
+        page: CatalogPage,
+    },
+    Failed {
+        request_id: u64,
+        message: String,
+    },
+    PlaybackFailed {
+        message: String,
+    },
+    PlaybackFallback {
+        playback: CatalogPlayback,
+    },
+    HomeUpdated(HomeUpdate),
 }
 
 enum RuntimeRequest {
+    ManageQueue {
+        request_id: u64,
+        edit: Option<QueueEdit>,
+    },
+    Queue(CatalogItem),
+    FollowArtist {
+        id: String,
+        following: bool,
+    },
     Fetch {
         request_id: u64,
         request: CatalogRequest,
     },
     Play(CatalogPlayback),
+    LoadHome {
+        force: bool,
+    },
     Shutdown,
 }
 
@@ -433,14 +864,16 @@ pub struct CatalogRuntime {
 }
 
 impl CatalogRuntime {
-    pub fn start(config: SpotifyApiConfig) -> io::Result<Self> {
+    pub fn start(config: SpotifyApiConfig, home: HomeConfig) -> io::Result<Self> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
+        let home = HomeWorker::new(home, home_cache_path(&config).ok());
         Self::start_with_factory_and_cancel(
             move || {
                 SpotifyCatalogSource::new_interactive(config.clone(), Arc::clone(&worker_cancelled))
             },
             cancelled,
+            home,
         )
     }
 
@@ -461,12 +894,17 @@ impl CatalogRuntime {
         S: CatalogSource + Send + 'static,
         F: FnMut() -> Result<S, CatalogError> + Send + 'static,
     {
-        Self::start_with_factory_and_cancel(factory, Arc::new(AtomicBool::new(false)))
+        Self::start_with_factory_and_cancel(
+            factory,
+            Arc::new(AtomicBool::new(false)),
+            HomeWorker::new(HomeConfig::default(), None),
+        )
     }
 
     fn start_with_factory_and_cancel<S, F>(
         factory: F,
         cancelled: Arc<AtomicBool>,
+        home: HomeWorker,
     ) -> io::Result<Self>
     where
         S: CatalogSource + Send + 'static,
@@ -476,7 +914,7 @@ impl CatalogRuntime {
         let (event_tx, event_rx) = mpsc::channel();
         let worker = thread::Builder::new()
             .name("spotify-tui-catalog".to_owned())
-            .spawn(move || run_worker(factory, request_rx, &event_tx))?;
+            .spawn(move || run_worker(factory, home, request_rx, &event_tx))?;
         Ok(Self {
             request_tx,
             event_rx,
@@ -498,8 +936,30 @@ impl CatalogRuntime {
             .map_err(|_| CatalogRuntimeError)
     }
 
+    pub fn follow_artist(&self, id: String, following: bool) -> Result<(), CatalogRuntimeError> {
+        self.request_tx
+            .send(RuntimeRequest::FollowArtist { id, following })
+            .map_err(|_| CatalogRuntimeError)
+    }
+
     pub fn try_event(&self) -> Option<CatalogEvent> {
         self.event_rx.try_recv().ok()
+    }
+
+    pub fn manage_queue(
+        &self,
+        request_id: u64,
+        edit: Option<QueueEdit>,
+    ) -> Result<(), CatalogRuntimeError> {
+        self.request_tx
+            .send(RuntimeRequest::ManageQueue { request_id, edit })
+            .map_err(|_| CatalogRuntimeError)
+    }
+
+    pub fn queue(&self, item: CatalogItem) -> Result<(), CatalogRuntimeError> {
+        self.request_tx
+            .send(RuntimeRequest::Queue(item))
+            .map_err(|_| CatalogRuntimeError)
     }
 
     pub fn play(&self, playback: CatalogPlayback) -> Result<(), CatalogRuntimeError> {
@@ -507,59 +967,104 @@ impl CatalogRuntime {
             .send(RuntimeRequest::Play(playback))
             .map_err(|_| CatalogRuntimeError)
     }
+
+    pub fn load_home(&self, force: bool) -> Result<(), CatalogRuntimeError> {
+        self.request_tx
+            .send(RuntimeRequest::LoadHome { force })
+            .map_err(|_| CatalogRuntimeError)
+    }
 }
 
 fn run_worker<S: CatalogSource, F: FnMut() -> Result<S, CatalogError>>(
     mut factory: F,
+    mut home: HomeWorker,
     request_rx: mpsc::Receiver<RuntimeRequest>,
     event_tx: &mpsc::Sender<CatalogEvent>,
 ) {
     let mut source: Option<S> = None;
-    while let Ok(mut runtime_request) = request_rx.recv() {
+    loop {
+        // Home loads one step at a time so user requests are never kept waiting
+        // for a long release scan. They share this worker, rather than having
+        // their own, because a second token owner could invalidate this one.
+        let received = if home.is_loading() {
+            request_rx.try_recv()
+        } else {
+            request_rx.recv().map_err(mpsc::TryRecvError::from)
+        };
+        let mut runtime_request = match received {
+            Ok(request) => request,
+            Err(mpsc::TryRecvError::Empty) => {
+                if !advance_home(&mut home, &mut source, &mut factory, event_tx) {
+                    return;
+                }
+                continue;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => return,
+        };
+        // A newer request only ever replaces a fetch nobody is waiting for. The
+        // worker is busy throughout a release scan, so plays and home loads queue
+        // up behind it and must survive whatever the user does next.
         while let Ok(newer) = request_rx.try_recv() {
-            runtime_request = newer;
+            let keep_running = match std::mem::replace(&mut runtime_request, newer) {
+                RuntimeRequest::Fetch { .. } => true,
+                RuntimeRequest::ManageQueue { request_id, edit } => {
+                    manage_queue(request_id, edit, &mut source, &mut factory, event_tx)
+                }
+                RuntimeRequest::Queue(item) => {
+                    queue_selection(item, &mut source, &mut factory, event_tx)
+                }
+                RuntimeRequest::FollowArtist { id, following } => {
+                    follow_artist(id, following, &mut source, &mut factory, event_tx)
+                }
+                RuntimeRequest::Play(playback) => {
+                    play_selection(playback, &mut source, &mut factory, event_tx)
+                }
+                RuntimeRequest::LoadHome { force } => begin_home(&mut home, force, event_tx),
+                RuntimeRequest::Shutdown => false,
+            };
+            if !keep_running {
+                return;
+            }
         }
         let (request_id, request) = match runtime_request {
+            RuntimeRequest::ManageQueue { request_id, edit } => {
+                if !manage_queue(request_id, edit, &mut source, &mut factory, event_tx) {
+                    return;
+                }
+                continue;
+            }
+            RuntimeRequest::Queue(item) => {
+                if !queue_selection(item, &mut source, &mut factory, event_tx) {
+                    return;
+                }
+                continue;
+            }
             RuntimeRequest::Fetch {
                 request_id,
                 request,
             } => (request_id, request),
             RuntimeRequest::Play(playback) => {
-                let result = source.as_mut().map_or_else(
-                    || {
-                        Err(CatalogError::Unavailable(
-                            "catalogue is not ready".to_owned(),
-                        ))
-                    },
-                    |source| source.play(&playback),
-                );
-                let event = match result {
-                    Ok(()) => None,
-                    Err(CatalogError::PlaybackUnavailable) => {
-                        Some(CatalogEvent::PlaybackFallback { playback })
-                    }
-                    Err(error) => Some(CatalogEvent::PlaybackFailed {
-                        message: error.to_string(),
-                    }),
-                };
-                if event.is_some_and(|event| event_tx.send(event).is_err()) {
+                if !play_selection(playback, &mut source, &mut factory, event_tx) {
+                    return;
+                }
+                continue;
+            }
+            RuntimeRequest::LoadHome { force } => {
+                if !begin_home(&mut home, force, event_tx) {
+                    return;
+                }
+                continue;
+            }
+            RuntimeRequest::FollowArtist { id, following } => {
+                if !follow_artist(id, following, &mut source, &mut factory, event_tx) {
                     return;
                 }
                 continue;
             }
             RuntimeRequest::Shutdown => return,
         };
-        let result = match source.as_mut() {
-            Some(source) => source.fetch(&request),
-            None => match factory() {
-                Ok(mut created) => {
-                    let result = created.fetch(&request);
-                    source = Some(created);
-                    result
-                }
-                Err(error) => Err(error),
-            },
-        };
+        let result =
+            ensure_source(&mut source, &mut factory).and_then(|source| source.fetch(&request));
         let event = match result {
             Ok(page) => CatalogEvent::Loaded { request_id, page },
             Err(error) => CatalogEvent::Failed {
@@ -571,6 +1076,122 @@ fn run_worker<S: CatalogSource, F: FnMut() -> Result<S, CatalogError>>(
             return;
         }
     }
+}
+
+fn ensure_source<'a, S, F>(
+    source: &'a mut Option<S>,
+    factory: &mut F,
+) -> Result<&'a mut S, CatalogError>
+where
+    F: FnMut() -> Result<S, CatalogError>,
+{
+    if source.is_none() {
+        *source = Some(factory()?);
+    }
+    Ok(source.as_mut().expect("the source was just created"))
+}
+
+fn follow_artist<S: CatalogSource, F: FnMut() -> Result<S, CatalogError>>(
+    id: String,
+    following: bool,
+    source: &mut Option<S>,
+    factory: &mut F,
+    event_tx: &mpsc::Sender<CatalogEvent>,
+) -> bool {
+    let result = ensure_source(source, factory)
+        .and_then(|source| source.follow_artist(&id, following))
+        .map(|()| following)
+        .map_err(|error| error.to_string());
+    event_tx
+        .send(CatalogEvent::ArtistFollowUpdated { id, result })
+        .is_ok()
+}
+
+fn manage_queue<S: CatalogSource, F: FnMut() -> Result<S, CatalogError>>(
+    request_id: u64,
+    edit: Option<QueueEdit>,
+    source: &mut Option<S>,
+    factory: &mut F,
+    event_tx: &mpsc::Sender<CatalogEvent>,
+) -> bool {
+    let result = ensure_source(source, factory)
+        .and_then(|source| source.manage_queue(edit))
+        .map_err(|error| error.to_string());
+    event_tx
+        .send(CatalogEvent::QueueLoaded { request_id, result })
+        .is_ok()
+}
+
+fn queue_selection<S: CatalogSource, F: FnMut() -> Result<S, CatalogError>>(
+    item: CatalogItem,
+    source: &mut Option<S>,
+    factory: &mut F,
+    event_tx: &mpsc::Sender<CatalogEvent>,
+) -> bool {
+    let result = ensure_source(source, factory)
+        .and_then(|source| source.queue(&item))
+        .map_err(|error| error.to_string());
+    event_tx
+        .send(CatalogEvent::QueueUpdated {
+            name: item.name().to_owned(),
+            result,
+        })
+        .is_ok()
+}
+
+fn play_selection<S, F>(
+    playback: CatalogPlayback,
+    source: &mut Option<S>,
+    factory: &mut F,
+    event_tx: &mpsc::Sender<CatalogEvent>,
+) -> bool
+where
+    S: CatalogSource,
+    F: FnMut() -> Result<S, CatalogError>,
+{
+    // A cached home can offer playback before any request has created the source.
+    let result = ensure_source(source, factory).and_then(|source| source.play(&playback));
+    let event = match result {
+        Ok(()) => None,
+        Err(CatalogError::PlaybackUnavailable) => Some(CatalogEvent::PlaybackFallback { playback }),
+        Err(error) => Some(CatalogEvent::PlaybackFailed {
+            message: error.to_string(),
+        }),
+    };
+    event.is_none_or(|event| event_tx.send(event).is_ok())
+}
+
+fn begin_home(home: &mut HomeWorker, force: bool, event_tx: &mpsc::Sender<CatalogEvent>) -> bool {
+    send_home_updates(home.begin(force, unix_now()), event_tx)
+}
+
+fn advance_home<S, F>(
+    home: &mut HomeWorker,
+    source: &mut Option<S>,
+    factory: &mut F,
+    event_tx: &mpsc::Sender<CatalogEvent>,
+) -> bool
+where
+    S: CatalogSource,
+    F: FnMut() -> Result<S, CatalogError>,
+{
+    let Some(step) = home.next_step().cloned() else {
+        return true;
+    };
+    let updates = match ensure_source(source, factory) {
+        Ok(source) => home
+            .advance(source.home_step(&step), unix_now())
+            .into_iter()
+            .collect(),
+        Err(error) => home.abort(&error.to_string(), unix_now()),
+    };
+    send_home_updates(updates, event_tx)
+}
+
+fn send_home_updates(updates: Vec<HomeUpdate>, event_tx: &mpsc::Sender<CatalogEvent>) -> bool {
+    updates
+        .into_iter()
+        .all(|update| event_tx.send(CatalogEvent::HomeUpdated(update)).is_ok())
 }
 
 impl Drop for CatalogRuntime {
@@ -680,14 +1301,30 @@ struct AlbumWire {
 
 impl AlbumWire {
     fn into_item(self) -> Option<CatalogItem> {
+        let year = self
+            .release_date
+            .as_deref()
+            .and_then(|date| date.get(..4))
+            .map(str::to_owned);
+        self.into_dated_item(year)
+    }
+
+    fn into_release(self) -> Option<HomeRelease> {
+        let date = self.release_date.clone()?;
+        let released_on = parse_release_day(&date)?;
+        Some(HomeRelease::new(
+            released_on,
+            self.into_dated_item(Some(date))?,
+        ))
+    }
+
+    fn into_dated_item(self, date: Option<String>) -> Option<CatalogItem> {
         let mut details = Vec::new();
         let artists = names(&self.artists);
         if !artists.is_empty() {
             details.push(artists);
         }
-        if let Some(year) = self.release_date.as_deref().and_then(|date| date.get(..4)) {
-            details.push(year.to_owned());
-        }
+        details.extend(date);
         Some(CatalogItem::new(
             CatalogItemKind::Album,
             self.id?,
@@ -711,6 +1348,26 @@ struct TrackWire {
 }
 
 impl TrackWire {
+    fn destination(&self, destination: TrackDestination) -> Result<CatalogRequest, CatalogError> {
+        let request = match destination {
+            TrackDestination::Album => self
+                .album
+                .as_ref()
+                .and_then(|album| album.id.as_ref())
+                .map(|id| CatalogRequest::Album(id.clone())),
+            TrackDestination::Artist => self
+                .artists
+                .first()
+                .and_then(|artist| artist.id.as_ref())
+                .map(|id| CatalogRequest::Artist(id.clone())),
+        };
+        request.ok_or_else(|| {
+            CatalogError::InvalidResponse(
+                "This track has no available album or artist page.".to_owned(),
+            )
+        })
+    }
+
     fn into_item(self, fallback_album: Option<&(String, String)>) -> Option<CatalogItem> {
         let mut details = Vec::new();
         let artists = names(&self.artists);
@@ -752,6 +1409,7 @@ impl TrackWire {
 
 #[derive(Debug, Deserialize)]
 struct TrackAlbumWire {
+    id: Option<String>,
     name: Option<String>,
     uri: Option<String>,
     #[serde(default)]
@@ -782,7 +1440,31 @@ impl PlaylistWire {
 
 #[derive(Debug, Deserialize)]
 struct NamedWire {
+    id: Option<String>,
     name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PlayHistoryWire {
+    track: Option<TrackWire>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FollowedArtistsResponse {
+    artists: FollowedArtistsPage,
+}
+
+#[derive(Debug, Deserialize)]
+struct FollowedArtistsPage {
+    #[serde(default)]
+    items: Vec<ArtistWire>,
+    next: Option<String>,
+    cursors: Option<CursorsWire>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CursorsWire {
+    after: Option<String>,
 }
 
 fn normalize_search(query: &str, response: SearchResponse) -> CatalogPage {
@@ -822,6 +1504,29 @@ fn normalize_search(query: &str, response: SearchResponse) -> CatalogPage {
     }
 }
 
+fn normalize_recently_played(response: Page<PlayHistoryWire>) -> Vec<CatalogItem> {
+    let mut seen = HashSet::new();
+    response
+        .items
+        .into_iter()
+        .filter_map(|entry| entry.track?.into_item(None))
+        .filter(|track| seen.insert(track.id.clone()))
+        .take(RECENTLY_PLAYED_SECTION_LIMIT)
+        .collect()
+}
+
+fn normalize_followed_artists(response: FollowedArtistsResponse) -> HomeData {
+    let FollowedArtistsPage {
+        items,
+        next,
+        cursors,
+    } = response.artists;
+    HomeData::FollowedArtists {
+        artist_ids: items.into_iter().filter_map(|artist| artist.id).collect(),
+        after: next.and(cursors).and_then(|cursors| cursors.after),
+    }
+}
+
 fn names(values: &[NamedWire]) -> String {
     values
         .iter()
@@ -846,6 +1551,187 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn album_queue_fetches_every_page_before_queueing_and_keeps_order() {
+        let mut offsets = Vec::new();
+        let uris = album_queue_tracks(|offset| {
+            offsets.push(offset);
+            Ok(if offset == 0 {
+                serde_json::from_str(
+                    r#"{"items":[{"uri":"spotify:track:first"},{"uri":null}],"next":"next-page"}"#,
+                )
+                .unwrap()
+            } else {
+                serde_json::from_str(r#"{"items":[{"uri":"spotify:track:last"}],"next":null}"#)
+                    .unwrap()
+            })
+        })
+        .unwrap();
+        assert_eq!(offsets, vec![0, 50]);
+        assert_eq!(uris, vec!["spotify:track:first", "spotify:track:last"]);
+        assert!(
+            album_queue_tracks(|offset| {
+                if offset == 0 {
+                    Ok(QueueTracksPage {
+                        items: vec![],
+                        next: Some("next".to_owned()),
+                    })
+                } else {
+                    Err(CatalogError::QuotaExceeded)
+                }
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn queue_url_and_http_request_target_the_selected_track_on_spotifyd() {
+        use std::io::{BufRead, BufReader, Write};
+        let mut url = queue_url("spotify:track:chosen", "local-device").unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        url.set_scheme("http").unwrap();
+        url.set_host(Some("127.0.0.1")).unwrap();
+        url.set_port(Some(listener.local_addr().unwrap().port()))
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(
+                line.trim(),
+                "POST /v1/me/player/queue?uri=spotify%3Atrack%3Achosen&device_id=local-device HTTP/1.1"
+            );
+            let mut authorized = false;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                authorized |= line
+                    .to_ascii_lowercase()
+                    .starts_with("authorization: bearer queue-token");
+            }
+            assert!(authorized);
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+        request_queue(&ureq::Agent::new_with_defaults(), &url, "queue-token").unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn album_queue_preserves_order_and_stops_at_first_failure() {
+        let uris = vec!["first".to_owned(), "second".to_owned(), "third".to_owned()];
+        let mut seen = Vec::new();
+        assert_eq!(
+            queue_tracks(&uris, |uri| {
+                seen.push(uri.to_owned());
+                Ok(())
+            })
+            .unwrap(),
+            3
+        );
+        assert_eq!(seen, uris);
+        seen.clear();
+        let error = queue_tracks(&uris, |uri| {
+            seen.push(uri.to_owned());
+            if uri == "second" {
+                Err(CatalogError::QuotaExceeded)
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap_err()
+        .to_string();
+        assert_eq!(seen, vec!["first", "second"]);
+        assert!(error.contains("Added 1/3 tracks"));
+        assert!(queue_tracks(&[], |_| panic!("empty album must not submit requests")).is_err());
+    }
+
+    #[test]
+    fn queue_writes_survive_fetch_coalescing_and_report_errors() {
+        struct QueueSource;
+        impl CatalogSource for QueueSource {
+            fn fetch(&mut self, _: &CatalogRequest) -> Result<CatalogPage, CatalogError> {
+                panic!("superseded fetch")
+            }
+            fn queue(&mut self, item: &CatalogItem) -> Result<usize, CatalogError> {
+                if item.id() == "first" {
+                    Ok(1)
+                } else {
+                    Err(CatalogError::QuotaExceeded)
+                }
+            }
+        }
+        let (request_tx, request_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        for id in ["first", "second"] {
+            request_tx
+                .send(RuntimeRequest::Queue(CatalogItem::new(
+                    CatalogItemKind::Track,
+                    id,
+                    format!("spotify:track:{id}"),
+                    id,
+                    "",
+                    None,
+                )))
+                .unwrap();
+            request_tx
+                .send(RuntimeRequest::Fetch {
+                    request_id: 1,
+                    request: CatalogRequest::Search("superseded".to_owned()),
+                })
+                .unwrap();
+        }
+        request_tx.send(RuntimeRequest::Shutdown).unwrap();
+        run_worker(
+            || Ok(QueueSource),
+            HomeWorker::new(HomeConfig::default(), None),
+            request_rx,
+            &event_tx,
+        );
+        assert_eq!(
+            event_rx.try_recv().unwrap(),
+            CatalogEvent::QueueUpdated {
+                name: "first".to_owned(),
+                result: Ok(1)
+            }
+        );
+        assert_eq!(
+            event_rx.try_recv().unwrap(),
+            CatalogEvent::QueueUpdated {
+                name: "second".to_owned(),
+                result: Err(CatalogError::QuotaExceeded.to_string())
+            }
+        );
+        assert!(event_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn current_track_pages_use_album_and_primary_artist_ids() {
+        let track: TrackWire = serde_json::from_str(
+            r#"{
+            "album": {"id": "album-id"},
+            "artists": [{"id": "primary"}, {"id": "guest"}]
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            track.destination(TrackDestination::Album).unwrap(),
+            CatalogRequest::Album("album-id".to_owned())
+        );
+        assert_eq!(
+            track.destination(TrackDestination::Artist).unwrap(),
+            CatalogRequest::Artist("primary".to_owned())
+        );
+        let missing: TrackWire = serde_json::from_str("{}").unwrap();
+        assert!(missing.destination(TrackDestination::Album).is_err());
+        assert!(missing.destination(TrackDestination::Artist).is_err());
+    }
 
     #[test]
     fn search_response_is_normalized_for_navigation_and_playback() {
@@ -927,6 +1813,7 @@ mod tests {
         let page = CatalogPage::Artist {
             artist,
             releases: vec![first_album, selected_album],
+            following: false,
         };
 
         assert_eq!(
@@ -937,6 +1824,402 @@ mod tests {
             page.prefetch_artwork_urls(1),
             vec!["https://example.com/first.jpg"]
         );
+    }
+
+    #[test]
+    fn recently_played_keeps_album_context_and_each_track_once() {
+        let response: Page<PlayHistoryWire> = serde_json::from_str(
+            r#"{
+                "items": [
+                    {"track": {"id":"track-1","uri":"spotify:track:track-1","name":"Solar","duration_ms":200000,"artists":[{"name":"Architects"}],"album":{"name":"The Sky","uri":"spotify:album:sky","images":[{"url":"https://example.com/sky.jpg"}]}},"played_at":"2026-10-31T10:00:00Z"},
+                    {"track": {"id":"track-1","uri":"spotify:track:track-1","name":"Solar","duration_ms":200000,"artists":[{"name":"Architects"}],"album":{"name":"The Sky","uri":"spotify:album:sky","images":[]}},"played_at":"2026-10-31T09:00:00Z"},
+                    {"track": null, "played_at":"2026-10-31T08:00:00Z"}
+                ]
+            }"#,
+        )
+        .expect("fixture should parse");
+
+        let items = normalize_recently_played(response);
+
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].kind(), CatalogItemKind::Track);
+        assert_eq!(items[0].image_url(), Some("https://example.com/sky.jpg"));
+        assert_eq!(items[0].playback().context_uri(), Some("spotify:album:sky"));
+    }
+
+    #[test]
+    fn followed_artists_expose_a_cursor_only_while_pages_remain() {
+        let parse = |json: &str| {
+            normalize_followed_artists(serde_json::from_str(json).expect("fixture should parse"))
+        };
+
+        assert_eq!(
+            parse(
+                r#"{"artists":{"items":[{"id":"a","uri":"spotify:artist:a","name":"A"}],"next":"https://api.spotify.com/v1/me/following?after=a","cursors":{"after":"a"}}}"#
+            ),
+            HomeData::FollowedArtists {
+                artist_ids: vec!["a".to_owned()],
+                after: Some("a".to_owned()),
+            }
+        );
+        assert_eq!(
+            parse(
+                r#"{"artists":{"items":[{"id":"b","uri":"spotify:artist:b","name":"B"}],"next":null,"cursors":{"after":"b"}}}"#
+            ),
+            HomeData::FollowedArtists {
+                artist_ids: vec!["b".to_owned()],
+                after: None,
+            }
+        );
+    }
+
+    #[test]
+    fn releases_show_their_full_date_and_need_day_precision() {
+        let album = |date: &str| -> AlbumWire {
+            serde_json::from_str(&format!(
+                r#"{{"id":"album","uri":"spotify:album:album","name":"New","release_date":"{date}","artists":[{{"name":"Architects"}}],"images":[]}}"#
+            ))
+            .expect("fixture should parse")
+        };
+
+        assert_eq!(
+            album("2026-10-30").into_release(),
+            Some(HomeRelease::new(
+                20_756,
+                CatalogItem::new(
+                    CatalogItemKind::Album,
+                    "album",
+                    "spotify:album:album",
+                    "New",
+                    "Architects • 2026-10-30",
+                    None,
+                )
+            ))
+        );
+        assert_eq!(album("2026-10").into_release(), None);
+        assert_eq!(album("2026").into_release(), None);
+        assert_eq!(
+            album("2026-10-30")
+                .into_item()
+                .expect("album should normalize")
+                .detail(),
+            "Architects • 2026"
+        );
+    }
+
+    /// Answers each home step from the test thread, so a test can hold a load
+    /// open while it sends the worker user requests.
+    struct SteppedHomeSource {
+        steps: mpsc::Sender<HomeStep>,
+        answers: mpsc::Receiver<Result<HomeData, CatalogError>>,
+    }
+
+    impl CatalogSource for SteppedHomeSource {
+        fn fetch(&mut self, request: &CatalogRequest) -> Result<CatalogPage, CatalogError> {
+            let CatalogRequest::Search(query) = request else {
+                return Err(CatalogError::InvalidRequest(
+                    "unexpected request".to_owned(),
+                ));
+            };
+            Ok(CatalogPage::Search {
+                query: query.clone(),
+                items: Vec::new(),
+            })
+        }
+
+        fn home_step(&mut self, step: &HomeStep) -> Result<HomeData, CatalogError> {
+            self.steps
+                .send(step.clone())
+                .map_err(|error| CatalogError::Unavailable(error.to_string()))?;
+            self.answers
+                .recv()
+                .map_err(|error| CatalogError::Unavailable(error.to_string()))?
+        }
+    }
+
+    struct PlayingHomeSource {
+        home: SteppedHomeSource,
+        plays: mpsc::Sender<CatalogPlayback>,
+    }
+
+    impl CatalogSource for PlayingHomeSource {
+        fn fetch(&mut self, request: &CatalogRequest) -> Result<CatalogPage, CatalogError> {
+            self.home.fetch(request)
+        }
+
+        fn play(&mut self, playback: &CatalogPlayback) -> Result<(), CatalogError> {
+            self.plays
+                .send(playback.clone())
+                .map_err(|error| CatalogError::Unavailable(error.to_string()))
+        }
+
+        fn home_step(&mut self, step: &HomeStep) -> Result<HomeData, CatalogError> {
+            self.home.home_step(step)
+        }
+    }
+
+    fn stepped_runtime() -> (
+        CatalogRuntime,
+        mpsc::Receiver<HomeStep>,
+        mpsc::Sender<Result<HomeData, CatalogError>>,
+    ) {
+        let (step_tx, step_rx) = mpsc::channel();
+        let (answer_tx, answer_rx) = mpsc::channel();
+        let runtime = CatalogRuntime::start_with_source(SteppedHomeSource {
+            steps: step_tx,
+            answers: answer_rx,
+        })
+        .expect("runtime should start");
+        (runtime, step_rx, answer_tx)
+    }
+
+    #[test]
+    fn user_requests_run_between_home_steps() {
+        let (runtime, steps, answers) = stepped_runtime();
+        runtime.load_home(false).expect("load should be accepted");
+        assert_eq!(
+            steps.recv_timeout(Duration::from_secs(1)),
+            Ok(HomeStep::RecentlyPlayed)
+        );
+
+        runtime
+            .fetch(1, CatalogRequest::Search("shikari".to_owned()))
+            .expect("search should be accepted");
+        answers
+            .send(Ok(HomeData::Items(Vec::new())))
+            .expect("worker should be waiting");
+
+        assert!(matches!(
+            receive_catalog_event(&runtime),
+            CatalogEvent::HomeUpdated(_)
+        ));
+        assert!(matches!(
+            receive_catalog_event(&runtime),
+            CatalogEvent::Loaded { request_id: 1, .. }
+        ));
+        assert_eq!(
+            steps.recv_timeout(Duration::from_secs(1)),
+            Ok(HomeStep::Playlists)
+        );
+        answers
+            .send(Err(CatalogError::QuotaExceeded))
+            .expect("worker should be waiting");
+    }
+
+    #[test]
+    fn a_home_load_is_not_dropped_by_a_request_queued_behind_it() {
+        let (runtime, steps, answers) = stepped_runtime();
+        runtime
+            .fetch(1, CatalogRequest::Search("first".to_owned()))
+            .expect("first search should be accepted");
+        assert!(matches!(
+            receive_catalog_event(&runtime),
+            CatalogEvent::Loaded { request_id: 1, .. }
+        ));
+
+        runtime.load_home(false).expect("load should be accepted");
+        runtime
+            .fetch(2, CatalogRequest::Search("second".to_owned()))
+            .expect("second search should be accepted");
+
+        assert_eq!(
+            steps.recv_timeout(Duration::from_secs(1)),
+            Ok(HomeStep::RecentlyPlayed)
+        );
+        answers
+            .send(Err(CatalogError::QuotaExceeded))
+            .expect("worker should be waiting");
+    }
+
+    #[test]
+    fn a_cached_home_can_play_before_any_request_created_the_source() {
+        let (play_tx, play_rx) = mpsc::channel();
+        let runtime = CatalogRuntime::start_with_source(RecordingSource { plays: play_tx })
+            .expect("runtime should start");
+        let playback = CatalogItem::new(
+            CatalogItemKind::Track,
+            "track",
+            "spotify:track:track",
+            "Track",
+            "Artist • Album",
+            None,
+        )
+        .playback();
+
+        runtime
+            .play(playback.clone())
+            .expect("playback request should be accepted");
+
+        assert_eq!(play_rx.recv_timeout(Duration::from_secs(1)), Ok(playback));
+    }
+
+    #[test]
+    fn a_play_queued_behind_a_home_step_survives_the_next_request() {
+        let (step_tx, step_rx) = mpsc::channel();
+        let (answer_tx, answer_rx) = mpsc::channel();
+        let (play_tx, play_rx) = mpsc::channel();
+        let runtime = CatalogRuntime::start_with_source(PlayingHomeSource {
+            home: SteppedHomeSource {
+                steps: step_tx,
+                answers: answer_rx,
+            },
+            plays: play_tx,
+        })
+        .expect("runtime should start");
+        runtime.load_home(false).expect("load should be accepted");
+        step_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("the worker should be inside a home step");
+        let playback = CatalogItem::new(
+            CatalogItemKind::Track,
+            "track",
+            "spotify:track:track",
+            "Track",
+            "Artist • Album",
+            None,
+        )
+        .playback();
+
+        runtime
+            .play(playback.clone())
+            .expect("playback request should be accepted");
+        runtime
+            .fetch(1, CatalogRequest::Search("next".to_owned()))
+            .expect("search should be accepted");
+        answer_tx
+            .send(Ok(HomeData::Items(Vec::new())))
+            .expect("worker should be waiting");
+
+        // Release the worker before asserting, because dropping the runtime joins it.
+        let played = play_rx.recv_timeout(Duration::from_secs(1));
+        drop(answer_tx);
+        assert_eq!(played, Ok(playback));
+    }
+
+    #[test]
+    fn a_source_that_cannot_start_fails_every_home_section_once() {
+        let runtime = CatalogRuntime::start_with_factory(|| -> Result<FakeSource, CatalogError> {
+            Err(CatalogError::Unavailable("sign-in required".to_owned()))
+        })
+        .expect("runtime should start");
+
+        runtime.load_home(false).expect("load should be accepted");
+
+        for _ in 0..HomeConfig::default().sections().len() {
+            assert!(matches!(
+                receive_catalog_event(&runtime),
+                CatalogEvent::HomeUpdated(HomeUpdate {
+                    status: crate::home::HomeSectionStatus::Notice(_),
+                    ..
+                })
+            ));
+        }
+    }
+
+    #[test]
+    fn artist_follow_http_uses_put_delete_and_accepts_empty_responses() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = artist_follow_url("artist-id").unwrap();
+        let local_url = Url::parse(&format!(
+            "http://{address}{}?{}",
+            url.path(),
+            url.query().unwrap()
+        ))
+        .unwrap();
+        let server = thread::spawn(move || {
+            for method in ["PUT", "DELETE"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(
+                    line.trim(),
+                    format!("{method} /v1/me/following?type=artist&ids=artist-id HTTP/1.1")
+                );
+                let mut authorized = false;
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).unwrap();
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if line
+                        .to_ascii_lowercase()
+                        .starts_with("authorization: bearer test-token")
+                    {
+                        authorized = true;
+                    }
+                }
+                assert!(authorized);
+                stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            }
+        });
+        let agent = ureq::Agent::new_with_defaults();
+        request_artist_follow(&agent, &local_url, true, "test-token").unwrap();
+        request_artist_follow(&agent, &local_url, false, "test-token").unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn queued_artist_follow_writes_survive_fetch_coalescing() {
+        struct FollowSource;
+        impl CatalogSource for FollowSource {
+            fn fetch(&mut self, _: &CatalogRequest) -> Result<CatalogPage, CatalogError> {
+                panic!("superseded fetches must be discarded")
+            }
+            fn follow_artist(&mut self, id: &str, following: bool) -> Result<(), CatalogError> {
+                assert_eq!(id, "artist");
+                if following {
+                    Ok(())
+                } else {
+                    Err(CatalogError::QuotaExceeded)
+                }
+            }
+        }
+        let (request_tx, request_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::channel();
+        for following in [true, false] {
+            request_tx
+                .send(RuntimeRequest::FollowArtist {
+                    id: "artist".to_owned(),
+                    following,
+                })
+                .unwrap();
+            request_tx
+                .send(RuntimeRequest::Fetch {
+                    request_id: 1,
+                    request: CatalogRequest::Search("superseded".to_owned()),
+                })
+                .unwrap();
+        }
+        request_tx.send(RuntimeRequest::Shutdown).unwrap();
+        run_worker(
+            || Ok(FollowSource),
+            HomeWorker::new(HomeConfig::default(), None),
+            request_rx,
+            &event_tx,
+        );
+        assert_eq!(
+            event_rx.try_recv().unwrap(),
+            CatalogEvent::ArtistFollowUpdated {
+                id: "artist".to_owned(),
+                result: Ok(true)
+            }
+        );
+        assert_eq!(
+            event_rx.try_recv().unwrap(),
+            CatalogEvent::ArtistFollowUpdated {
+                id: "artist".to_owned(),
+                result: Err(CatalogError::QuotaExceeded.to_string())
+            }
+        );
+        assert!(event_rx.try_recv().is_err());
     }
 
     struct FakeSource;
@@ -1053,6 +2336,63 @@ mod tests {
             .expect("playback request should be accepted");
 
         assert_eq!(play_rx.recv_timeout(Duration::from_secs(1)), Ok(playback));
+    }
+
+    #[test]
+    fn selections_target_spotifyd_directly() {
+        let mut requests = Vec::new();
+        let result = play_on_spotifyd("spotifyd", |device_id| {
+            requests.push(device_id.map(str::to_owned));
+            Ok(())
+        });
+
+        assert!(result.is_ok());
+        assert_eq!(requests, vec![Some("spotifyd".to_owned())]);
+    }
+
+    #[test]
+    fn a_missing_spotifyd_device_falls_back_to_the_active_device() {
+        let mut requests = Vec::new();
+        let result = play_on_spotifyd("spotifyd", |device_id| {
+            requests.push(device_id.map(str::to_owned));
+            if device_id.is_some() {
+                Err(CatalogError::PlaybackUnavailable)
+            } else {
+                Ok(())
+            }
+        });
+
+        assert!(result.is_ok());
+        assert_eq!(requests, vec![Some("spotifyd".to_owned()), None]);
+    }
+
+    #[test]
+    fn other_playback_failures_are_not_retried_on_another_device() {
+        let mut requests = 0;
+        let result = play_on_spotifyd("spotifyd", |_| {
+            requests += 1;
+            Err(CatalogError::QuotaExceeded)
+        });
+
+        assert!(matches!(result, Err(CatalogError::QuotaExceeded)));
+        assert_eq!(requests, 1);
+    }
+
+    #[test]
+    fn a_playlist_plays_as_its_own_context() {
+        let playlist = CatalogItem::new(
+            CatalogItemKind::Playlist,
+            "mix",
+            "spotify:playlist:mix",
+            "Mix",
+            "",
+            None,
+        );
+
+        assert_eq!(
+            playback_body(&playlist.playback()),
+            serde_json::json!({ "context_uri": "spotify:playlist:mix", "position_ms": 0 })
+        );
     }
 
     #[test]

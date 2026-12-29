@@ -6,16 +6,16 @@ use futures_util::StreamExt;
 use std::collections::HashMap;
 use thiserror::Error;
 #[cfg(target_os = "linux")]
-use zbus::{
-    Connection,
-    names::OwnedBusName,
-    zvariant::{OwnedObjectPath, OwnedValue},
-};
+use zbus::{Connection, OwnedObjectPath, OwnedVariant, names::OwnedBusName};
 
 #[cfg(target_os = "linux")]
 const SPOTIFYD_BUS_NAME: &str = "org.mpris.MediaPlayer2.spotifyd";
 #[cfg(target_os = "linux")]
 const SPOTIFYD_CONTROL_BUS_NAME: &str = "rs.spotifyd";
+// zbus waits forever by default, which would leave the worker unable to report
+// a stuck Spotifyd or act on a retry.
+#[cfg(target_os = "linux")]
+const DBUS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(target_os = "linux")]
 fn is_spotifyd_bus_name(name: &str) -> bool {
@@ -78,6 +78,24 @@ pub struct TrackMetadata {
     pub art_url: Option<String>,
 }
 
+impl TrackMetadata {
+    pub fn spotify_track_id(&self) -> Option<&str> {
+        let value = self.track_id.as_deref()?;
+        let id = value
+            .strip_prefix("spotify:track:")
+            .or_else(|| {
+                value
+                    .strip_prefix("https://open.spotify.com/track/")
+                    .map(|id| id.split('?').next().unwrap_or(id))
+            })
+            // Spotifyd maps spotify:track:<id> to this D-Bus object path.
+            .or_else(|| value.strip_prefix("/spotify/track/"))
+            .or_else(|| value.strip_prefix("/org/spotify/track/"))
+            .or_else(|| value.strip_prefix("/org/mpris/MediaPlayer2/Track/"))?;
+        (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_alphanumeric())).then_some(id)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaybackSnapshot {
     pub status: PlaybackStatus,
@@ -96,10 +114,12 @@ pub enum PlaybackCommand {
     OpenUri(String),
 }
 
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Clone, Error, PartialEq, Eq)]
 pub enum PlaybackError {
     #[error("spotifyd is disconnected")]
     Disconnected,
+    #[error("spotifyd has not connected to Spotify yet")]
+    NoSpotifySession,
     #[error("could not connect to the session bus: {0}")]
     SessionBus(String),
     #[error("MPRIS request failed: {0}")]
@@ -139,7 +159,9 @@ pub type PlatformPlaybackSource = crate::local_control::LocalControlPlaybackSour
 #[cfg(target_os = "linux")]
 impl MprisPlaybackSource {
     pub async fn connect() -> Result<Self, PlaybackError> {
-        let connection = Connection::session()
+        let connection = zbus::connection::Builder::session()
+            .method_timeout(DBUS_CALL_TIMEOUT)
+            .build()
             .await
             .map_err(|error| PlaybackError::SessionBus(error.to_string()))?;
 
@@ -149,7 +171,6 @@ impl MprisPlaybackSource {
     #[cfg(test)]
     pub(crate) async fn connect_to_address(address: String) -> Result<Self, PlaybackError> {
         let connection = zbus::connection::Builder::address(address.as_str())
-            .map_err(|error| PlaybackError::SessionBus(error.to_string()))?
             .build()
             .await
             .map_err(|error| PlaybackError::SessionBus(error.to_string()))?;
@@ -204,7 +225,6 @@ impl MprisPlaybackSource {
 
         MprisPlayerProxy::builder(&self.connection)
             .destination(service)
-            .map_err(mpris_error)?
             .build()
             .await
             .map_err(mpris_error)
@@ -220,12 +240,11 @@ impl PlaybackSource for MprisPlaybackSource {
             .ok_or(PlaybackError::Disconnected)?;
         let controls = SpotifydControlsProxy::builder(&self.connection)
             .destination(service)
-            .map_err(control_error)?
             .build()
             .await
             .map_err(control_error)?;
 
-        controls.transfer_playback().await.map_err(control_error)
+        controls.transfer_playback().await.map_err(activation_error)
     }
 
     async fn snapshot(&self) -> Result<PlaybackSnapshot, PlaybackError> {
@@ -258,9 +277,7 @@ impl PlaybackSource for MprisPlaybackSource {
         let service = player.inner().destination().to_owned();
         let properties = zbus::fdo::PropertiesProxy::builder(&self.connection)
             .destination(service.clone())
-            .map_err(mpris_error)?
             .path("/org/mpris/MediaPlayer2")
-            .map_err(mpris_error)?
             .build()
             .await
             .map_err(mpris_error)?;
@@ -340,7 +357,7 @@ trait MprisPlayer {
     fn playback_status(&self) -> zbus::Result<String>;
 
     #[zbus(property)]
-    fn metadata(&self) -> zbus::Result<HashMap<String, OwnedValue>>;
+    fn metadata(&self) -> zbus::Result<HashMap<String, OwnedVariant>>;
 
     #[zbus(property)]
     fn position(&self) -> zbus::Result<i64>;
@@ -372,11 +389,35 @@ fn control_error(error: impl fmt::Display) -> PlaybackError {
     PlaybackError::Control(error.to_string())
 }
 
+// Spotifyd owns its bus name from launch but only serves its controls once it
+// has a Spotify session.
 #[cfg(target_os = "linux")]
-fn normalize_metadata(mut metadata: HashMap<String, OwnedValue>) -> TrackMetadata {
+fn activation_error(error: zbus::Error) -> PlaybackError {
+    match &error {
+        zbus::Error::MethodError(name, ..) if is_missing_object_error(name.as_str()) => {
+            PlaybackError::NoSpotifySession
+        }
+        _ => control_error(error),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_missing_object_error(name: &str) -> bool {
+    matches!(
+        name,
+        "org.freedesktop.DBus.Error.UnknownObject"
+            | "org.freedesktop.DBus.Error.UnknownInterface"
+            | "org.freedesktop.DBus.Error.UnknownMethod"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn normalize_metadata(mut metadata: HashMap<String, OwnedVariant>) -> TrackMetadata {
     TrackMetadata {
-        track_id: take_value::<OwnedObjectPath>(&mut metadata, "mpris:trackid")
-            .map(|path| path.to_string()),
+        track_id: take_value::<String>(&mut metadata, "xesam:url").or_else(|| {
+            take_value::<OwnedObjectPath>(&mut metadata, "mpris:trackid")
+                .map(|path| path.to_string())
+        }),
         title: take_value(&mut metadata, "xesam:title"),
         artists: take_value(&mut metadata, "xesam:artist").unwrap_or_default(),
         album: take_value(&mut metadata, "xesam:album"),
@@ -386,9 +427,9 @@ fn normalize_metadata(mut metadata: HashMap<String, OwnedValue>) -> TrackMetadat
 }
 
 #[cfg(target_os = "linux")]
-fn take_value<T>(metadata: &mut HashMap<String, OwnedValue>, key: &str) -> Option<T>
+fn take_value<T>(metadata: &mut HashMap<String, OwnedVariant>, key: &str) -> Option<T>
 where
-    T: TryFrom<OwnedValue>,
+    T: TryFrom<OwnedVariant>,
 {
     metadata.remove(key)?.try_into().ok()
 }
@@ -433,6 +474,17 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn missing_controls_mean_spotifyd_has_no_session() {
+        assert!(is_missing_object_error(
+            "org.freedesktop.DBus.Error.UnknownObject"
+        ));
+        assert!(!is_missing_object_error(
+            "org.freedesktop.DBus.Error.AccessDenied"
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn recognizes_spotifyd_unique_mpris_bus_name() {
         assert!(is_spotifyd_bus_name(
             "org.mpris.MediaPlayer2.spotifyd.instance215550"
@@ -462,5 +514,44 @@ mod tests {
         assert!(!is_spotifyd_bus_name(
             "org.mpris.MediaPlayer2.spotifyd.instanceother"
         ));
+    }
+}
+
+#[cfg(test)]
+mod track_link_tests {
+    use super::*;
+
+    #[test]
+    fn track_links_support_local_control_and_mpris_metadata() {
+        for value in [
+            "spotify:track:abc123",
+            "https://open.spotify.com/track/abc123?si=test",
+            "/spotify/track/abc123",
+            "/org/spotify/track/abc123",
+            "/org/mpris/MediaPlayer2/Track/abc123",
+        ] {
+            let track = TrackMetadata {
+                track_id: Some(value.to_owned()),
+                ..TrackMetadata::default()
+            };
+            assert_eq!(track.spotify_track_id(), Some("abc123"));
+        }
+        for value in [
+            "",
+            "spotify:episode:abc",
+            "spotify:track:",
+            "/org/mpris/MediaPlayer2/TrackList/NoTrack",
+            "spotify:track:../other",
+            "/spotify/episode/abc123",
+            "/spotify/local/abc123",
+            "/spotify/track/",
+            "/spotify/track/../other",
+        ] {
+            let track = TrackMetadata {
+                track_id: Some(value.to_owned()),
+                ..TrackMetadata::default()
+            };
+            assert_eq!(track.spotify_track_id(), None);
+        }
     }
 }

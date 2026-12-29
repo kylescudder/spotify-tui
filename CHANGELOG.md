@@ -5,11 +5,35 @@ uses semantic versioning once public releases begin.
 
 ## Unreleased
 
-## 0.1.0 - 2026-09-17
+- Release builds now target Linux x86_64, Linux ARM64 and Apple Silicon macOS.
+  Intel macOS and Windows remain in CI as experimental source targets.
+  Releases no longer include Intel Mac or Windows binaries or the PowerShell
+  installer.
 
-- Initial public release for Linux x86_64/aarch64 and Apple Silicon macOS.
-  Intel macOS and Windows remain experimental source-only targets and are not
-  included in the published release assets.
+## 0.2.0 - 2026-11-14
+
+- A queue view, opened with `v` from the player, Home, or a catalogue page.
+  `j`/`k` select, `d`/`Delete` removes, `J`/`K` reorder, `c` then `y` clears
+  manually added tracks, and `R` refreshes. Edits keep automatic context
+  tracks, current playback, and history.
+- `Q` on Home and catalogue pages queues the selected track or album on
+  Spotifyd without interrupting playback.
+- Queue edits are checked against a revision inside Spotifyd's event loop, so
+  an edit is rejected instead of changing the wrong track after another client
+  modifies the queue. A failed or timed-out edit requires a refresh first.
+- The macOS and Windows Spotifyd runtimes and the Homebrew formula now include
+  a checksum-verified librespot-connect 0.8.0 patch that adds queue editing to
+  local control. Stock Linux/MPRIS runtimes and older runtimes show a read-only
+  queue with upgrade instructions.
+- Reading the queue needs the `user-read-playback-state` Spotify permission,
+  so existing users are asked to authorize catalogue access once more.
+- Opening the current track's album or artist page now works with Spotifyd's
+  `/spotify/track/<id>` MPRIS paths.
+- Release publishing names the repository explicitly, so the artifact-only
+  publishing job no longer fails while inferring it from Git.
+- Dependency updates now come from Renovate instead of Dependabot.
+
+## 0.1.0 - 2026-11-05
 
 - Initial Ratatui application and deterministic playback state model.
 - Phone-free Linux startup through Spotifyd's local D-Bus transfer control,
@@ -53,6 +77,22 @@ uses semantic versioning once public releases begin.
 - Artist-page artwork now follows the selected release, falling back to the
   artist image, while a separate speculative worker prefetches nearby images
   into the shared LRU cache without blocking foreground artwork.
+- A Home page that opens on launch with recently played tracks, recent releases
+  from followed artists, your playlists, and your top artists. Sections load
+  and fail independently, update while you browse, are cached for six hours,
+  and can be reordered, disabled, or tuned under `[home]`.
+- Home needs additional Spotify permissions, so existing users are asked to
+  authorize once more on their next launch.
+- `Esc` on the player now opens Home instead of quitting; `q` and `Ctrl-C` still
+  quit. `H` opens Home from any page.
+- Selecting a track or playlist now targets Spotifyd by device ID, so it plays
+  straight after login instead of dropping to "spotifyd is disconnected", and
+  always plays locally rather than on another active device. A selection made
+  while Spotifyd is still starting waits for it, a stopped daemon is restarted,
+  and `playback.startup_uri` no longer replaces what was just selected.
+- Activation failures are now shown instead of leaving a stale disconnected
+  screen, including when Spotifyd has no Spotify session yet, and D-Bus calls
+  time out so a stuck Spotifyd cannot block the retry key.
 - Cached artwork now bypasses the worker queue and is applied before drawing the
   next frame; pending downloads and terminal encoding are checked every 16 ms
   instead of waiting for the 250 ms idle input tick.
@@ -66,10 +106,8 @@ uses semantic versioning once public releases begin.
   `403` permission and `429` quota responses.
 - Removed the planned audio spectrum from the product scope and dropped the
   unused `cava` dependency from Nix and Homebrew packaging.
-- Locked Nix flake, Homebrew formula automation, supported-platform release
-  assets, the direct POSIX installer, checksums, and build provenance. The
-  PowerShell installer remains tested experimental groundwork and is not
-  published in `0.1.0`.
+- Locked Nix flake, Homebrew formula automation, cross-platform release assets,
+  direct POSIX and PowerShell installers, checksums, and build provenance.
 - Bound public and per-platform release approvals to the exact Cargo package
   version so a version bump automatically invalidates stale readiness state.
 - Added a Balm-style, write-scoped Homebrew tap deploy key, an explicit

@@ -4,7 +4,7 @@
 
 Build a polished, keyboard-first Spotify TUI. Audio playback is always local
 through `spotifyd`; Spotify Web API catalogue access supplies search and browse
-data and starts exact catalogue selections on the active Spotifyd device. A
+data and starts exact catalogue selections on the local Spotifyd device. A
 startup preflight requires its client configuration and local authorization
 token before the player opens.
 
@@ -20,9 +20,7 @@ Version 1 has three supported distribution routes:
 
 Linux runtime acceptance is complete. Apple Silicon macOS Homebrew acceptance
 was approved for `0.1.0` on 2026-09-17. Intel macOS and Windows remain
-experimental source-only targets: their adapters and installer groundwork stay
-in the repository and ordinary CI, but `0.1.0` does not publish their assets or
-claim support for them.
+experimental source targets.
 
 ## Product boundary
 
@@ -52,12 +50,17 @@ Version 1 must provide:
   search must open the browser and resume automatically without asking the user
   to leave the TUI or run another command. Never ask for or store a client
   secret or Spotify password.
+- A Home page opened on launch, showing recently played tracks, recent releases
+  from followed artists, the user's playlists, and their top artists, so that
+  playback does not depend on already knowing what to search for.
 - Clear empty, disconnected, paused, loading, and error states.
 - A visually intentional layout that works at common terminal sizes.
 
-Version 1 does not include saved-library browsing, playlist editing, lyrics, or
-recommendations. Catalogue browsing is optional and must never be required for
-the controller to start or work.
+Version 1 does not include playlist editing or lyrics. Saved-track browsing and
+top tracks are the planned next additions to Home. Spotify's recommendation
+endpoints are not available to personal developer apps, so Home is built only
+from the user's own listening data. Catalogue browsing is optional and must
+never be required for the controller to start or work.
 
 ## Platform and reliability seams
 
@@ -101,7 +104,17 @@ exists. Use that local interface to make Spotifyd active, then rediscover the
 process-unique MPRIS name. Do not require the user to select the device from a
 phone or another Spotify client. If `playback.startup_uri` is configured, open
 it through MPRIS after activation; otherwise preserve Spotify's existing
-resumable context.
+resumable context. A selection clears the startup URI first, because Spotify can
+activate Spotifyd for that selection and the two would otherwise race.
+
+`TransferPlayback` only calls librespot's `Spirc::activate`, which marks the
+device active locally. It does not make Spotify treat Spotifyd as the active
+device, and the next cluster update naming another device, or none, disconnects
+it again and removes its MPRIS name. Never rely on it to make a Web API request
+succeed. Spotifyd serves `rs.spotifyd.Controls` only once it has a Spotify
+session, although it owns its bus name from launch, so an unknown-object reply
+means no session rather than a failed call. zbus method calls have no default
+timeout, so the session connection sets one.
 
 Spotifyd does not expose the Linux D-Bus/MPRIS interface on macOS or Windows.
 Those platforms therefore use the `local_control` feature patched into the
@@ -152,7 +165,7 @@ platform player adapter -> PlaybackSource -> AppState -> Ratatui view
 art URL/cache           -> ArtworkSource -------^
 keyboard                -> Command dispatcher -> PlaybackSource
 Spotify Web API         -> CatalogSource -> BrowserState -> Ratatui view
-selected Spotify URI    ----------------> PlaybackSource
+selected Spotify URI    -> CatalogSource -> Spotifyd, by device ID
 ```
 
 The view must depend on `AppState`, not D-Bus, HTTP, or subprocess handles. This
@@ -165,12 +178,29 @@ Authorization Code with PKCE. The refresh token is stored in the user's state
 directory with owner-only Unix permissions; no client secret is accepted.
 `CatalogSource` normalizes Search, artist releases, and album tracks while the
 worker owns HTTP and token refresh away from the render/input thread. Selecting
-playable content passes its URI to `PlaybackSource`, so the Web API never
+playable content asks the Web API to start it on Spotifyd, so the Web API never
 streams audio or becomes the playback transport.
 Startup is gated by a two-step setup flow: it persists the user-supplied client
 ID without discarding existing configuration, then opens the browser for the
 loopback authorization callback. Missing, stale, and corrupt tokens return to
 that retryable flow before the player opens.
+
+Home loads inside the same catalogue worker, one `HomeStep` at a time, and the
+worker checks for user requests between steps. It must stay on that worker:
+PKCE refresh tokens can rotate, so a second token owner could invalidate the
+first and force a browser sign-in. For the same reason nothing in the release
+scan runs concurrently. `BrowserState` holds `HomePage` outside its history so
+sections can update while the user is on another page. Bump
+`AUTHORIZATION_VERSION` whenever `AUTHORIZATION_SCOPES` changes so that existing
+tokens return to the authorization step instead of failing with `403`.
+
+The new-releases section has no Web API of its own. It lists followed artists,
+then requests `album` and `single` separately for each one, because a combined
+`include_groups` response is reported to be grouped by type and a small limit
+would hide a new single behind older albums. The order is not documented, so
+results are always sorted locally. `/artists/{id}/albums` accepts a `limit` of
+at most 10, which the February 2026 changelog does not mention; check an
+endpoint's reference page rather than relying on the changelog.
 
 Spotify's Development Mode restrictions still apply. Spotify uses
 per-developer quota buckets, returns `429` for quota/rate limiting, limits apps
@@ -219,18 +249,15 @@ The release infrastructure is implemented in this repository:
   then updates the Homebrew tap after the assets are public. Manual rehearsals
   can explicitly validate deploy-key and branch-policy write access with one
   content-neutral empty commit to the tap's `main` branch.
-  `release-readiness.toml` additionally
-  blocks public tags until the exact Cargo package version is explicitly
-  approved for public release and live runtime acceptance on Linux and macOS;
-  an old version's approvals cannot carry across a version bump.
+  Publication relies on automated checks. There is no manual approval file.
 - `scripts/install.sh` provides the published HTTPS-only `curl | sh` path for
   Linux and Apple Silicon macOS. It selects the matching release, supports
   pinned versions and user-writable destinations, verifies SHA-256 before
   replacing binaries, preserves existing configuration, installs a pinned
   bundled Spotifyd when necessary on Linux and the compatible patched runtime
   on macOS, creates platform user-startup definitions, and starts them in the
-  installation session. `scripts/install.ps1` and its tests remain experimental
-  groundwork and are not included in `0.1.0` release assets.
+  installation session. Install, upgrade, dependency opt-out, service,
+  invalid-version, and tampered-artifact paths have offline tests.
 - Direct archives include Spotifyd's GPLv3 licence and publish its complete
   corresponding 0.4.2 source plus the applied patch beside the binaries. Linux
   uses the hash-pinned upstream x86_64 MPRIS build and a native ARM64 source
@@ -259,8 +286,8 @@ write was validated successfully by the manual rehearsal. The workflow stamps
 the actual product repository into the release installer at build time, so forks
 also remain functional.
 
-Ordinary CI continues exercising Intel macOS and Windows to preserve future
-portability, but the release workflow deliberately excludes both targets.
+Ordinary CI continues exercising Intel macOS and Windows, including the
+PowerShell installer. The release workflow excludes both platforms.
 
 ## Remaining execution sequence
 
@@ -280,13 +307,20 @@ previews on artist pages, responsive now-playing and catalogue artwork, and
 normal/narrow layout tests. The catalogue vertical
 slice is implemented behind `CatalogSource`: PKCE authentication and token
 refresh, typed search results, artist releases, album tracks, keyboard history,
-stale-result rejection, and exact URI playback on the active Spotifyd device all
+stale-result rejection, and exact URI playback on the local Spotifyd device all
 have deterministic tests. Catalogue playback deliberately bypasses Spotifyd
-0.4.2's off-by-one MPRIS `OpenUri` implementation, while a Web API `404` falls
-back to the selected local URI instead of becoming a fatal player state. The
-local-control adapter and patched Spotifyd packaging are also implemented for
-macOS, with experimental Windows coverage retained in ordinary CI. Controlled
-tests cover actionable catalogue `403`/`429` mapping. The remaining work is:
+0.4.2's off-by-one MPRIS `OpenUri` implementation. Requests name Spotifyd with
+`device_id`, because Spotify only sends an untargeted request to a device it
+already considers active, while a named idle device runs librespot's `Play`
+handler, which activates it and so brings up MPRIS. Spotifyd exposes neither its
+name nor its ID locally, so `spotifyd_device` reads `device_name` from the same
+config locations and derives the ID as Spotifyd 0.4.2 does, the hex SHA-1 of the
+name; recheck this when updating the pin. A `404` retries without a device, since
+that ID can be wrong for a config in an unknown location. A final `404` while
+Spotifyd is unreachable holds the selection in `AppState` and repeats the Web API
+request on the next snapshot, and only a connected player uses `OpenUri`. The
+macOS and experimental Windows adapters use the patched Spotifyd runtime.
+Controlled tests cover actionable catalogue `403`/`429` mapping.
 
 Live validation on `stevie` has confirmed Spotifyd OAuth, phone-free activation,
 automatic recovery after restarting Spotifyd, a successful `nix run .` build,
@@ -296,13 +330,12 @@ prefetched images, exact selected-track playback, cached authorization after a
 restart, and responsive layouts. Keep those paths in regression coverage, but
 they are no longer open implementation tasks.
 
-1. Complete the final non-publishing GitHub Actions rehearsal for the narrowed
-   Linux and Apple Silicon macOS release matrix. Require every supported binary,
-   Nix, POSIX installer, and Homebrew job to pass. The production tap deploy key
-   was already validated with a content-neutral empty commit.
-2. Merge the release-readiness change, create the annotated `v0.1.0` tag, and
-   verify that the tagged workflow publishes and attests its archives before it
-   updates `Formula/spotify-tui.rb` in `kylescudder/homebrew-tap`.
+1. Rehearse the Linux and Apple Silicon macOS release matrix with a manual
+   non-publishing workflow run. Check the binaries, Nix packages, POSIX
+   installer, and Homebrew formula.
+2. On the next tagged release, verify that the workflow publishes and attests
+   its archives before updating `Formula/spotify-tui.rb` in
+   `kylescudder/homebrew-tap`.
 3. Cut over the workstation only after the tagged release succeeds.
    - Update the dotfiles/Home Manager package and Hyprland workspace-10 launch
      command, perform a clean NixOS rebuild, and retain a simple rollback to
@@ -333,8 +366,7 @@ remaining implementation:
   in a supported Apple Silicon macOS terminal, and in the documented narrow
   fallback.
 - Pull-request CI passes Rust and Nix checks on Linux plus Rust and build checks
-  on macOS from a clean checkout. Experimental Windows CI remains informative
-  but is not a `0.1.0` release gate.
+  on macOS from a clean checkout.
 - `nix build`, `nix flake check`, and the Home Manager integration succeed on a
   clean NixOS system, and the workspace-10 launcher survives a clean rebuild.
 - A release rehearsal proves the Nix flake on supported Linux systems and the
@@ -372,5 +404,3 @@ The project owner approved Apple Silicon Homebrew acceptance for `0.1.0` on
 2026-09-17 after a staged formula built and installed the bundled patched
 Spotifyd, linked successfully after the expected stock-Spotifyd conflict was
 resolved, passed `brew test`, reported `spotify-tui 0.1.0`, and ran successfully.
-Intel macOS and Windows are explicitly outside the supported `0.1.0` release
-scope.

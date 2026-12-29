@@ -2,7 +2,8 @@ use std::time::{Duration, Instant};
 
 use crate::{
     artwork::Artwork,
-    browser::BrowserState,
+    browser::{BrowserCommand, BrowserEffect, BrowserState},
+    catalog::CatalogPlayback,
     playback::{PlaybackSnapshot, PlaybackStatus, TrackMetadata},
 };
 
@@ -27,6 +28,19 @@ pub enum Command {
     },
     AdjustVolume(f64),
     Quit,
+}
+
+impl Command {
+    pub const fn applies_on_home(&self) -> bool {
+        matches!(
+            self,
+            Self::Authenticate
+                | Self::RetryConnection
+                | Self::TogglePlayback
+                | Self::PreviousTrack
+                | Self::NextTrack
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +130,7 @@ pub struct AppState {
     catalog_artwork: ArtworkState,
     catalog_artwork_url: Option<String>,
     browser: BrowserState,
+    waiting_selection: Option<CatalogPlayback>,
     track_revision: u64,
     catalog_revision: u64,
     should_quit: bool,
@@ -130,6 +145,7 @@ impl Default for AppState {
             catalog_artwork: ArtworkState::Unavailable,
             catalog_artwork_url: None,
             browser: BrowserState::default(),
+            waiting_selection: None,
             track_revision: 0,
             catalog_revision: 0,
             should_quit: false,
@@ -146,12 +162,43 @@ impl AppState {
         self.playback.as_ref()
     }
 
+    pub fn wait_for_spotifyd(&mut self, selection: CatalogPlayback) {
+        self.waiting_selection = Some(selection);
+    }
+
+    pub fn forget_waiting_selection(&mut self) {
+        self.waiting_selection = None;
+    }
+
+    // Anything that started playing in the meantime is newer than the selection.
+    pub fn take_waiting_selection(&mut self) -> Option<CatalogPlayback> {
+        let selection = self.waiting_selection.take()?;
+        let already_playing = self
+            .playback
+            .as_ref()
+            .is_some_and(|playback| *playback.status() == PlaybackStatus::Playing);
+        (!already_playing).then_some(selection)
+    }
+
     pub const fn artwork(&self) -> &ArtworkState {
         &self.artwork
     }
 
     pub const fn catalog_artwork(&self) -> &ArtworkState {
         &self.catalog_artwork
+    }
+
+    pub fn browse(&mut self, command: BrowserCommand) -> BrowserEffect {
+        if let BrowserCommand::OpenCurrent(destination) = command {
+            let id = self
+                .playback
+                .as_ref()
+                .and_then(|playback| playback.track().spotify_track_id())
+                .map(str::to_owned);
+            self.browser.open_current(destination, id.as_deref())
+        } else {
+            self.browser.apply(command)
+        }
     }
 
     pub const fn browser(&self) -> &BrowserState {
@@ -269,7 +316,155 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::{CatalogItem, CatalogItemKind};
     use image::DynamicImage;
+
+    #[test]
+    fn player_links_accept_spotifyd_mpris_track_paths() {
+        use crate::{
+            browser::BrowserView,
+            catalog::{CatalogRequest, TrackDestination},
+            input,
+        };
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        for (key, destination) in [
+            ('b', TrackDestination::Album),
+            ('A', TrackDestination::Artist),
+        ] {
+            let mut app = AppState::default();
+            app.reduce(AppEvent::PlaybackUpdated {
+                snapshot: snapshot(
+                    "/spotify/track/4cOdK2wGLETKBW3PvgPWqT",
+                    PlaybackStatus::Playing,
+                    Duration::ZERO,
+                ),
+                observed_at: Instant::now(),
+            });
+            let command = input::browser_command_for_key(
+                KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+                app.browser().mode(),
+            )
+            .unwrap();
+
+            assert_eq!(
+                app.browse(command),
+                BrowserEffect::Fetch {
+                    request_id: 1,
+                    request: CatalogRequest::Track {
+                        id: "4cOdK2wGLETKBW3PvgPWqT".to_owned(),
+                        destination,
+                    },
+                },
+                "{key} should open the current track's page instead of the no-track error"
+            );
+            assert!(matches!(app.browser().view(), BrowserView::Loading { .. }));
+        }
+    }
+
+    #[test]
+    fn player_links_open_exact_destinations_and_back_returns_to_player() {
+        use crate::{
+            browser::{BrowserMode, BrowserView},
+            catalog::{CatalogEvent, CatalogPage, CatalogRequest, TrackDestination},
+            input,
+        };
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        for (key, destination, kind) in [
+            ('b', TrackDestination::Album, CatalogItemKind::Album),
+            ('A', TrackDestination::Artist, CatalogItemKind::Artist),
+        ] {
+            let mut app = AppState::default();
+            app.browse(BrowserCommand::OpenHome);
+            app.browse(BrowserCommand::Back);
+            app.reduce(AppEvent::PlaybackUpdated {
+                snapshot: snapshot(
+                    "spotify:track:exact",
+                    PlaybackStatus::Paused,
+                    Duration::ZERO,
+                ),
+                observed_at: Instant::now(),
+            });
+            let command = input::browser_command_for_key(
+                KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE),
+                app.browser().mode(),
+            )
+            .unwrap();
+            assert_eq!(
+                app.browse(command),
+                BrowserEffect::Fetch {
+                    request_id: 1,
+                    request: CatalogRequest::Track {
+                        id: "exact".to_owned(),
+                        destination
+                    },
+                }
+            );
+            let item = CatalogItem::new(kind, "id", "uri", "Name", "Detail", None);
+            let page = match destination {
+                TrackDestination::Album => CatalogPage::Album {
+                    album: item,
+                    tracks: vec![],
+                },
+                TrackDestination::Artist => CatalogPage::Artist {
+                    artist: item,
+                    releases: vec![],
+                    following: false,
+                },
+            };
+            app.browser_mut().resolve(CatalogEvent::Loaded {
+                request_id: 1,
+                page,
+            });
+            assert!(matches!(app.browser().view(), BrowserView::Page { .. }));
+            assert_eq!(app.playback().unwrap().status(), &PlaybackStatus::Paused);
+            app.browse(BrowserCommand::Back);
+            assert_eq!(app.browser().mode(), BrowserMode::Closed);
+        }
+    }
+
+    #[test]
+    fn player_link_failures_and_cancelled_requests_return_to_player() {
+        use crate::{
+            browser::{BrowserMode, BrowserView},
+            catalog::{CatalogEvent, CatalogPage, TrackDestination},
+        };
+        let mut app = AppState::default();
+        assert_eq!(
+            app.browse(BrowserCommand::OpenCurrent(TrackDestination::Album)),
+            BrowserEffect::None
+        );
+        assert!(matches!(app.browser().view(), BrowserView::Error { .. }));
+        app.browse(BrowserCommand::Back);
+        assert_eq!(app.browser().mode(), BrowserMode::Closed);
+        app.reduce(AppEvent::PlaybackUpdated {
+            snapshot: snapshot(
+                "spotify:track:exact",
+                PlaybackStatus::Playing,
+                Duration::ZERO,
+            ),
+            observed_at: Instant::now(),
+        });
+        app.browse(BrowserCommand::OpenCurrent(TrackDestination::Artist));
+        app.browser_mut().resolve(CatalogEvent::Failed {
+            request_id: 2,
+            message: "offline".to_owned(),
+        });
+        assert!(
+            matches!(app.browser().view(), BrowserView::Error { message } if message == "offline")
+        );
+        app.browse(BrowserCommand::Back);
+        app.browse(BrowserCommand::OpenCurrent(TrackDestination::Artist));
+        app.browse(BrowserCommand::Back);
+        app.browser_mut().resolve(CatalogEvent::Loaded {
+            request_id: 3,
+            page: CatalogPage::Search {
+                query: "late".to_owned(),
+                items: vec![],
+            },
+        });
+        assert_eq!(app.browser().mode(), BrowserMode::Closed);
+    }
 
     fn snapshot(track_id: &str, status: PlaybackStatus, position: Duration) -> PlaybackSnapshot {
         PlaybackSnapshot {
@@ -426,6 +621,43 @@ mod tests {
                 .position_at(observed_at + Duration::from_secs(30)),
             Duration::from_secs(90)
         );
+    }
+
+    fn selection() -> CatalogPlayback {
+        CatalogItem::new(
+            CatalogItemKind::Track,
+            "one",
+            "spotify:track:one",
+            "One",
+            "",
+            None,
+        )
+        .playback()
+    }
+
+    #[test]
+    fn a_waiting_selection_is_handed_over_once() {
+        let mut state = AppState::default();
+        state.wait_for_spotifyd(selection());
+        state.reduce(AppEvent::PlaybackUpdated {
+            snapshot: snapshot("one", PlaybackStatus::Stopped, Duration::ZERO),
+            observed_at: Instant::now(),
+        });
+
+        assert_eq!(state.take_waiting_selection(), Some(selection()));
+        assert_eq!(state.take_waiting_selection(), None);
+    }
+
+    #[test]
+    fn playback_that_started_meanwhile_replaces_a_waiting_selection() {
+        let mut state = AppState::default();
+        state.wait_for_spotifyd(selection());
+        state.reduce(AppEvent::PlaybackUpdated {
+            snapshot: snapshot("two", PlaybackStatus::Playing, Duration::ZERO),
+            observed_at: Instant::now(),
+        });
+
+        assert_eq!(state.take_waiting_selection(), None);
     }
 
     #[test]

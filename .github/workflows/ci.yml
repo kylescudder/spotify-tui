@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   workflows:
-    name: GitHub Actions definitions
+    name: Check (workflows)
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
@@ -34,11 +34,24 @@ jobs:
           "$RUNNER_TEMP/actionlint" -color
 
   rust:
-    name: Rust (${{ matrix.os }})
+    name: Check (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025]
+        # The fewest tests each platform must pass. Platform-gated tests make
+        # the counts differ. Raise a minimum when adding tests; lowering one
+        # needs a reason in the pull request.
+        include:
+          - os: ubuntu-24.04
+            minimum_tests: 251
+          - os: ubuntu-24.04-arm
+            minimum_tests: 251
+          - os: macos-15
+            minimum_tests: 244
+          - os: macos-15-intel
+            minimum_tests: 244
+          - os: windows-2025
+            minimum_tests: 214
     runs-on: ${{ matrix.os }}
     steps:
       - name: Check out source
@@ -59,11 +72,26 @@ jobs:
       - name: Lint
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
+      - name: Reject skipped tests
+        shell: bash
+        run: |
+          if grep -rnE '#\[ignore' src tests; then
+            echo "::error::Remove #[ignore]: a skipped test hides missing coverage."
+            exit 1
+          fi
+
       - name: Test
-        run: cargo test --locked --all-targets --all-features
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked --all-targets --all-features 2>&1 | tee test-results.log
+
+      - name: Verify every test ran
+        shell: bash
+        run: sh scripts/verify-test-results.sh test-results.log "${{ matrix.minimum_tests }}"
 
   spotifyd-control:
-    name: Patched Spotifyd control server
+    name: E2E (spotifyd)
     runs-on: ubuntu-24.04
     steps:
       - name: Check out source
@@ -104,10 +132,17 @@ jobs:
           --no-default-features --features local_control
           local_control::tests
 
+      - name: Test patched queue state
+        run: >-
+          cargo test --locked
+          --manifest-path spotifyd-upstream/Cargo.toml
+          -p spotifyd -p librespot-connect --no-default-features --features spotifyd/local_control
+          queue_control::tests
+
   spotifyd-linux-runtime:
-    name: Linux ARM64 Spotifyd runtime
+    name: E2E (spotifyd arm64)
     runs-on: ubuntu-24.04-arm
-    container: rust:1.88.0-bullseye@sha256:b315f988b86912bafa7afd39a6ded0a497bf850ec36578ca9a3bdd6a14d5db4e
+    container: rust:1.98.0-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -147,7 +182,7 @@ jobs:
           spotifyd-upstream/target/release/spotifyd
 
   nix:
-    name: Nix flake (${{ matrix.os }})
+    name: Check (nix, ${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -170,7 +205,7 @@ jobs:
         run: nix build --print-build-logs
 
   installers:
-    name: Installers (${{ matrix.os }})
+    name: Build (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -201,6 +236,9 @@ jobs:
             "$formula"
           sh scripts/validate-homebrew-formula.sh "$formula"
 
+      - name: Test Spotifyd build dependency installation
+        run: sh tests/spotifyd-build-dependencies.sh
+
       - name: Test release safety gates
         run: sh tests/release-safety.sh
 
@@ -212,7 +250,7 @@ jobs:
         run: shellcheck scripts/*.sh tests/*.sh
 
   windows-installer:
-    name: Installer (Windows)
+    name: Build (Windows)
     runs-on: windows-2025
     steps:
       - name: Check out source

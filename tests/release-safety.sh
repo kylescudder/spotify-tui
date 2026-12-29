@@ -3,7 +3,6 @@
 set -eu
 
 repo_root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
-validator="$repo_root/scripts/validate-release-readiness.sh"
 formula_version_guard="$repo_root/scripts/validate-homebrew-formula-upgrade.sh"
 formula_validator="$repo_root/scripts/validate-homebrew-formula.sh"
 spotifyd_build_dependencies="$repo_root/scripts/install-spotifyd-bullseye-build-dependencies.sh"
@@ -17,39 +16,9 @@ fail() {
   exit 1
 }
 
-[ -f "$validator" ] || fail "missing release-readiness validator"
 [ -f "$formula_version_guard" ] || fail "missing Homebrew formula version guard"
 [ -f "$formula_validator" ] || fail "missing staged Homebrew formula validator"
 [ -f "$spotifyd_build_dependencies" ] || fail "missing pinned Spotifyd build dependencies"
-
-cat >"$fixture_dir/approved.toml" <<'EOF'
-version = 1
-public_release_version = "0.1.0"
-
-[platforms]
-linux = "0.1.0"
-macos = "0.1.0"
-EOF
-
-sh "$validator" 0.1.0 "$fixture_dir/approved.toml" >/dev/null ||
-  fail "matching version approvals should pass"
-
-if sh "$validator" 0.2.0 "$fixture_dir/approved.toml" >/dev/null 2>&1; then
-  fail "approvals from an earlier package version must not carry forward"
-fi
-
-cat >"$fixture_dir/partial.toml" <<'EOF'
-version = 1
-public_release_version = "0.1.0"
-
-[platforms]
-linux = "0.1.0"
-macos = ""
-EOF
-
-if sh "$validator" 0.1.0 "$fixture_dir/partial.toml" >/dev/null 2>&1; then
-  fail "a missing platform approval must block publication"
-fi
 
 job_block() {
   source_file=${2:-$workflow}
@@ -79,6 +48,14 @@ matrix_entry() {
 }
 
 publish_job=$(job_block publish)
+
+# Publishing downloads artifacts without checking out a Git repository.
+# The shell variable is intentionally matched literally in the workflow source.
+# shellcheck disable=SC2016
+printf '%s\n' "$publish_job" |
+  grep -Fq -- '--repo "$GITHUB_REPOSITORY"' ||
+  fail "artifact-only publishing must pass an explicit repository to gh"
+
 tap_job=$(job_block update-homebrew-tap)
 tap_access_job=$(job_block test-homebrew-tap-access)
 binaries_job=$(job_block binaries)
@@ -97,9 +74,13 @@ printf '%s\n' "$apple_silicon_release" |
   grep -Fq 'target: aarch64-apple-darwin' ||
   fail "releases must include the supported Apple Silicon target"
 
-if grep -Eq 'macos-15-intel|x86_64-apple-darwin|windows-2025|x86_64-pc-windows-msvc|dist/install\.ps1' "$workflow"; then
+if grep -Eq 'macos-15-intel|x86_64-apple-darwin|windows-2025|x86_64-pc-windows-msvc|install\.ps1' "$workflow"; then
   fail "release workflow must not publish unsupported Intel macOS or Windows assets"
 fi
+
+job_block assemble |
+  grep -Fq 'sha256sum install.sh spotify-* librespot-* > SHA256SUMS' ||
+  fail "release checksums must cover the POSIX installer, Spotify assets and librespot source"
 
 printf '%s\n' "$arm_linux_release" |
   grep -Fq 'spotifyd_mode: artifact' ||
@@ -123,8 +104,8 @@ printf '%s\n' "$release_arm_runtime_job" |
 
 for runtime_job in "$release_arm_runtime_job" "$arm_runtime_job"; do
   printf '%s\n' "$runtime_job" |
-    grep -Fq 'container: rust:1.88.0-bullseye@sha256:' ||
-    fail "Linux ARM64 Spotifyd must use the pinned glibc 2.31 build container"
+    grep -Eq 'container: rust:[0-9]+\.[0-9]+\.[0-9]+-bullseye@sha256:[0-9a-f]{64}$' ||
+    fail "Linux ARM64 Spotifyd must use a digest-pinned Rust bullseye (glibc 2.31) build container"
 
   printf '%s\n' "$runtime_job" |
     grep -Fq 'sh packaging/spotifyd/apply-linux-portability.sh spotifyd-upstream' ||

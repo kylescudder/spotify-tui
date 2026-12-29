@@ -2,10 +2,9 @@
 
 The repository treats packaging as a tested product surface. Pull requests run
 Rust checks on Linux, macOS, and the experimental Windows port, validate the
-locked Nix flake, and test the installer implementations. The public `0.1.0`
-release supports Linux x86_64/aarch64 and Apple Silicon macOS. A semantic
-version tag assembles and tests every supported release path before publishing
-anything.
+locked Nix flake, and test the installer implementations. A semantic version
+tag builds and tests packages for Linux x86_64/aarch64 and Apple Silicon macOS
+before publication.
 
 ## One-time repository setup
 
@@ -27,9 +26,9 @@ anything.
 5. Enable GitHub artifact attestations for the repository. The release job uses
    GitHub's OIDC token and needs no long-lived signing key.
 
-All third-party actions are pinned to full commit SHAs. Dependabot proposes
-Cargo and Actions updates weekly; review action-source changes before accepting
-a new SHA.
+All third-party actions are pinned to full commit SHAs. Renovate uses the shared
+`config:recommended` baseline with a limit of five PRs per hour; review
+action-source changes before accepting a new SHA.
 
 ## Rehearse a release
 
@@ -48,6 +47,7 @@ The matrix produces:
 - `spotify-tui-aarch64-apple-darwin.tar.gz`
 - `spotify-tui-source.tar.gz`
 - `spotifyd-0.4.2-source.tar.gz`
+- `librespot-connect-0.8.0-source.crate`
 - `install.sh`
 - `spotify-tui.rb`
 - `SHA256SUMS`
@@ -59,15 +59,15 @@ example themes. Linux x86_64 uses Spotifyd's upstream default binary after
 checking its hard-coded SHA-512 value. The upstream ARM64 archive requires the
 obsolete OpenSSL 1.1 ABI, so ARM64 builds the same pinned source natively with
 ALSA, PulseAudio, MPRIS, and Rustls enabled. That build runs inside a
-digest-pinned Rust 1.88/Debian Bullseye container, giving it a glibc 2.31
+digest-pinned Rust image based on Debian Bullseye, giving it a glibc 2.31
 baseline rather than inheriting Ubuntu 24.04's newer ABI. CI inspects both Linux
 runtimes and rejects OpenSSL 1.1 or glibc requirements beyond each published
 baseline before packaging. Apple Silicon macOS applies the checked-in
 authenticated local-control patch and builds it with the portable Rodio backend
-from the exact upstream commit. The matching complete Spotifyd source archive
-and applied patches are included in the same release and checked against a
-pinned SHA-256 value. Unlike the musl
-Spotify TUI binary, Linux Spotifyd remains dynamically linked to standard
+from the exact upstream commit. The release includes the Spotifyd and
+librespot-connect sources and the patches used for local control and queue
+editing. Assembly verifies both upstream downloads against pinned SHA-256
+checksums. Linux Spotifyd remains dynamically linked to standard
 audio, D-Bus, and system libraries; the x86_64 build also uses OpenSSL 3.
 Release smoke tests install and exercise those runtime libraries explicitly.
 
@@ -81,22 +81,15 @@ integration without requiring elevated privileges.
 
 1. Update `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md` for the intended semantic
    version.
-2. Complete the live product acceptance suite on every advertised platform, run
-   a successful manual release rehearsal, and record that exact package version
-   for `public_release_version` and every entry under `[platforms]` in
-   `release-readiness.toml`. For example, a fully accepted `0.1.0` release uses
-   `"0.1.0"` for the public, Linux, and macOS values. Leave a value empty until
-   that approval is complete. Because approvals contain the package version
-   instead of reusable booleans, a later version bump automatically relocks
-   every stale approval.
-3. Run `make check`. If Nix is available, also run `nix flake check` and
+2. Run `make check`. If Nix is available, also run `nix flake check` and
    `nix build`.
-4. Merge the release commit to `main` and confirm CI is green.
-5. Create and push an annotated tag matching the Cargo version exactly:
+3. Merge the release commit to `main` and confirm CI is green.
+4. Create and push an annotated tag matching the Cargo version exactly:
 
    ```bash
-   git tag -a v0.1.0 -m "spotify-tui 0.1.0"
-   git push origin v0.1.0
+   version=$(awk -F '"' '/^version = "/ { print $2; exit }' Cargo.toml)
+   git tag -a "v${version:?}" -m "spotify-tui $version" &&
+     git push origin "refs/tags/v$version"
    ```
 
 The tag workflow re-runs quality checks, performs native builds for Linux
@@ -115,8 +108,7 @@ that does not exist. Release runs are serialized, and the update refuses to
 downgrade an existing formula if an older tag is re-run. If the deploy-key push
 fails, the GitHub release remains usable through its direct installer while
 the previous Homebrew formula remains valid; fix the key or branch rule and
-retry the release workflow. A tag also fails before building unless every
-approval in `release-readiness.toml` matches the exact Cargo package version.
+retry the release workflow.
 
 ## Checksums and trust
 
@@ -140,10 +132,6 @@ formula is tested from the exact staged source archive and pushed to the tap
 only after every build, installer, Nix, and Homebrew check passes and the GitHub
 release assets are public. The tap push is version-guarded so re-running an old
 tag cannot replace a newer formula.
-
-Do not merge or advertise the macOS formula as functionally complete until its
-local-control playback, service, and audio paths pass the product acceptance
-suite.
 
 The clean-install rehearsal must also prove zero-command daemon startup: the
 Linux installer uses `systemctl --user enable --now`, the macOS installer

@@ -15,7 +15,7 @@ use crossterm::{
 };
 use ratatui::{Terminal, backend::CrosstermBackend};
 use spotify_tui::{
-    app::{AppEvent, AppState, ArtworkState, Command},
+    app::{AppEvent, AppState, ArtworkState, Command, ConnectionState},
     artwork::{ArtworkEvent, ArtworkRenderer, ArtworkRuntime, ArtworkTarget},
     auth::{self, AuthOutcome},
     browser::{BrowserCommand, BrowserEffect, BrowserMode},
@@ -48,7 +48,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(LaunchMode::Version) => {
-            println!("spotify-tui {}", cli::VERSION);
+            println!("{}", cli::version_line());
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -98,6 +98,8 @@ fn run_tui_app() -> Result<(), Box<dyn Error>> {
         return Ok(());
     };
     let mut app = AppState::default();
+    app.browser_mut()
+        .set_home_sections(config.home().sections());
     let lifecycle = SpotifydLifecycle::from_environment()?;
     let lifecycle_error = lifecycle
         .ensure_running()
@@ -110,7 +112,12 @@ fn run_tui_app() -> Result<(), Box<dyn Error>> {
             .spotify_api()
             .cloned()
             .expect("onboarding guarantees Spotify API configuration"),
+        config.home().clone(),
     )?;
+    if config.home().open_on_startup() {
+        app.browser_mut().apply(BrowserCommand::OpenHome);
+        catalog.load_home(false)?;
+    }
     let services = RuntimeServices {
         playback: &playback,
         artwork: &artwork,
@@ -377,17 +384,46 @@ fn run(
 
         let browser_mode = app.browser().mode();
         if let Some(command) = input::browser_command_for_key(key, browser_mode) {
-            match app.browser_mut().apply(command) {
+            match app.browse(command) {
+                BrowserEffect::ManageQueue { request_id, edit } => {
+                    if let Err(error) = services.catalog.manage_queue(request_id, edit) {
+                        app.browser_mut().resolve(CatalogEvent::QueueLoaded {
+                            request_id,
+                            result: Err(error.to_string()),
+                        });
+                    }
+                }
+                BrowserEffect::FollowArtist { id, following } => {
+                    if let Err(error) = services.catalog.follow_artist(id.clone(), following) {
+                        app.browser_mut()
+                            .resolve(CatalogEvent::ArtistFollowUpdated {
+                                id,
+                                result: Err(error.to_string()),
+                            });
+                    }
+                }
+                BrowserEffect::Queue(item) => {
+                    let name = item.name().to_owned();
+                    if let Err(error) = services.catalog.queue(item) {
+                        app.browser_mut().resolve(CatalogEvent::QueueUpdated {
+                            name,
+                            result: Err(error.to_string()),
+                        });
+                    }
+                }
                 BrowserEffect::None => {}
                 BrowserEffect::Quit => {
                     app.reduce(AppEvent::QuitRequested);
                     return Ok(SessionOutcome::Quit);
                 }
-                BrowserEffect::Play(uri) => {
-                    dispatch(app, services.playback, PlaybackCommand::OpenUri(uri));
+                BrowserEffect::LoadHome { force } => {
+                    if let Err(error) = services.catalog.load_home(force) {
+                        app.reduce(AppEvent::PlaybackFailed(error.to_string()));
+                    }
                 }
-                BrowserEffect::PlayTrack(target) => {
-                    if let Err(error) = services.catalog.play(target) {
+                BrowserEffect::Play(selection) => {
+                    begin_selection(app, services);
+                    if let Err(error) = services.catalog.play(selection) {
                         app.reduce(AppEvent::PlaybackFailed(error.to_string()));
                     }
                 }
@@ -406,13 +442,21 @@ fn run(
             continue;
         }
 
-        if browser_mode != BrowserMode::Closed {
+        if !matches!(
+            browser_mode,
+            BrowserMode::Closed | BrowserMode::Home | BrowserMode::Queue
+        ) {
             continue;
         }
 
         let Some(command) = input::command_for_key(key) else {
             continue;
         };
+        if matches!(browser_mode, BrowserMode::Home | BrowserMode::Queue)
+            && !command.applies_on_home()
+        {
+            continue;
+        }
         match command {
             Command::Quit => {
                 app.reduce(AppEvent::QuitRequested);
@@ -485,6 +529,11 @@ fn drain_playback_events(app: &mut AppState, services: &RuntimeServices<'_>) {
                         track_revision: app.track_revision(),
                         message: error.to_string(),
                     });
+                }
+                if let Some(selection) = app.take_waiting_selection()
+                    && let Err(error) = services.catalog.play(selection)
+                {
+                    app.reduce(AppEvent::PlaybackFailed(error.to_string()));
                 }
             }
             PlaybackEvent::Disconnected => {
@@ -559,6 +608,13 @@ fn drain_catalog_events(app: &mut AppState, services: &RuntimeServices<'_>) {
             CatalogEvent::PlaybackFailed { message } => {
                 app.reduce(AppEvent::PlaybackFailed(message));
             }
+            // Spotifyd has no local player until it is active, so a selection
+            // Spotify could not deliver waits to be requested again by then.
+            CatalogEvent::PlaybackFallback { playback }
+                if !matches!(app.connection(), ConnectionState::Connected) =>
+            {
+                app.wait_for_spotifyd(playback);
+            }
             CatalogEvent::PlaybackFallback { playback } => {
                 dispatch(
                     app,
@@ -566,10 +622,25 @@ fn drain_catalog_events(app: &mut AppState, services: &RuntimeServices<'_>) {
                     PlaybackCommand::OpenUri(playback.uri().to_owned()),
                 );
             }
-            event @ (CatalogEvent::Loaded { .. } | CatalogEvent::Failed { .. }) => {
+            event @ (CatalogEvent::QueueLoaded { .. }
+            | CatalogEvent::QueueUpdated { .. }
+            | CatalogEvent::ArtistFollowUpdated { .. }
+            | CatalogEvent::Loaded { .. }
+            | CatalogEvent::Failed { .. }
+            | CatalogEvent::HomeUpdated(_)) => {
                 app.browser_mut().resolve(event);
             }
         }
+    }
+}
+
+fn begin_selection(app: &mut AppState, services: &RuntimeServices<'_>) {
+    app.forget_waiting_selection();
+    if let Err(error) = services.playback.begin_selection() {
+        app.reduce(AppEvent::PlaybackFailed(error.to_string()));
+    }
+    if !matches!(app.connection(), ConnectionState::Connected) {
+        reconnect(app, services);
     }
 }
 

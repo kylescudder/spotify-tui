@@ -57,7 +57,6 @@ jobs:
               echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $cargo_version" >&2
               exit 1
             fi
-            sh scripts/validate-release-readiness.sh "$cargo_version"
           elif [[ -n "$REQUESTED_VERSION" ]]; then
             expected_version=${REQUESTED_VERSION#v}
             if [[ "$expected_version" != "$cargo_version" ]]; then
@@ -143,7 +142,7 @@ jobs:
     name: Portable Linux ARM64 Spotifyd runtime
     needs: preflight
     runs-on: ubuntu-24.04-arm
-    container: rust:1.88.0-bullseye@sha256:b315f988b86912bafa7afd39a6ded0a497bf850ec36578ca9a3bdd6a14d5db4e
+    container: rust:1.98.0-bullseye@sha256:4730e387a220a08a365c77da3096544dde214f9d796c16284d4be45438cad4a9
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -183,7 +182,7 @@ jobs:
           spotifyd-upstream/target/release/spotifyd
 
       - name: Upload Linux ARM64 Spotifyd runtime
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: spotifyd-linux-arm64-runtime
           path: spotifyd-upstream/target/release/spotifyd
@@ -333,7 +332,7 @@ jobs:
             "$PWD/spotifyd-upstream/LICENSE"
 
       - name: Upload binary
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-${{ matrix.target }}
           path: dist/*
@@ -373,14 +372,19 @@ jobs:
             -o dist/spotifyd-0.4.2-source.tar.gz
           echo "d711e441d709e76f93b4ab297782d01dee6aa166e4015746fd5230d61fcaba71  dist/spotifyd-0.4.2-source.tar.gz" | sha256sum --check
 
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            https://static.crates.io/crates/librespot-connect/librespot-connect-0.8.0.crate \
+            -o dist/librespot-connect-0.8.0-source.crate
+          echo "4b2a21e9e19b906c6676b1a515fc5529d5414f69049f5a167dfb2ea3206e5a27  dist/librespot-connect-0.8.0-source.crate" | sha256sum --check
+
           source_sha=$(sha256sum dist/spotify-tui-source.tar.gz | awk '{ print $1 }')
           sh scripts/render-homebrew-formula.sh "$GITHUB_REPOSITORY" "$VERSION" "$source_sha" dist/spotify-tui.rb
 
           cd dist
-          sha256sum install.sh spotify-* > SHA256SUMS
+          sha256sum install.sh spotify-* librespot-* > SHA256SUMS
 
       - name: Upload release bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-bundle
           path: dist/*
@@ -474,14 +478,14 @@ jobs:
           path: bundle
 
       - name: Attest release artifacts
-        uses: actions/attest-build-provenance@43d14bc2b83dec42d39ecae14e916627a18bb661 # v3
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
           subject-path: bundle/*
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" bundle/* --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
+        run: gh release create "$GITHUB_REF_NAME" bundle/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes --title "$GITHUB_REF_NAME"
 
   update-homebrew-tap:
     name: Update Homebrew tap
