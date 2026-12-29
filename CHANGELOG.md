@@ -5,6 +5,11 @@ uses semantic versioning once public releases begin.
 
 ## Unreleased
 
+- Release builds now target Linux x86_64, Linux ARM64 and Apple Silicon macOS.
+  Intel macOS and Windows remain in CI as experimental source targets.
+  Releases no longer include Intel Mac or Windows binaries or the PowerShell
+  installer.
+
 ## 0.2.0 - 2026-11-14
 
 - A queue view, opened with `v` from the player, Home, or a catalogue page.

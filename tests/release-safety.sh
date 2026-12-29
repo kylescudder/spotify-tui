@@ -66,8 +66,21 @@ homebrew_style_step=$(step_block "Validate formula style")
 homebrew_install_step=$(step_block "Install and test formula from staged source")
 arm_linux_release=$(matrix_entry ubuntu-24.04-arm)
 x86_linux_release=$(matrix_entry ubuntu-24.04)
+apple_silicon_release=$(matrix_entry macos-15)
 arm_runtime_job=$(job_block spotifyd-linux-runtime "$ci_workflow")
 release_arm_runtime_job=$(job_block spotifyd-linux-arm64)
+
+printf '%s\n' "$apple_silicon_release" |
+  grep -Fq 'target: aarch64-apple-darwin' ||
+  fail "releases must include the supported Apple Silicon target"
+
+if grep -Eq 'macos-15-intel|x86_64-apple-darwin|windows-2025|x86_64-pc-windows-msvc|install\.ps1' "$workflow"; then
+  fail "release workflow must not publish unsupported Intel macOS or Windows assets"
+fi
+
+job_block assemble |
+  grep -Fq 'sha256sum install.sh spotify-* librespot-* > SHA256SUMS' ||
+  fail "release checksums must cover the POSIX installer, Spotify assets and librespot source"
 
 printf '%s\n' "$arm_linux_release" |
   grep -Fq 'spotifyd_mode: artifact' ||

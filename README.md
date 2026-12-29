@@ -7,18 +7,17 @@
 A local-first terminal Spotify interface powered by `spotifyd`. Playback,
 controls, now-playing metadata, and artwork use a local player interface. Search,
 artist releases, album tracks, and play-from-search use a user-authorized
-Spotify Web API client. Version 1 targets a Nix flake on Linux and Homebrew on
-macOS, plus direct POSIX and Windows installers.
+Spotify Web API client. Install with Nix on Linux, Homebrew on Apple Silicon
+macOS, or the direct installer on either platform.
 
 The project is under active development. Linux playback uses Spotifyd's MPRIS
-interface. macOS and Windows use the authenticated, loopback-only local-control
-adapter included in Spotify TUI's pinned Spotifyd build.
+interface. Apple Silicon macOS uses the authenticated, loopback-only
+local-control adapter included in Spotify TUI's pinned Spotifyd build.
 
 ## Installation
 
-The canonical repository is `kylescudder/spotify-tui`. Installation URLs become
-live after the first tagged release. The release workflow stamps the actual
-repository into both direct installers, which also keeps forks functional.
+The canonical repository is `kylescudder/spotify-tui`. The release workflow
+stamps the actual repository into the direct installer so forks also work.
 
 ### Nix
 
@@ -64,7 +63,7 @@ with session MPRIS, so it also starts at login. Set
 Spotifyd service; Spotify TUI still verifies that daemon is running whenever it
 launches.
 
-### Homebrew on macOS
+### Homebrew on Apple Silicon macOS
 
 Spotify TUI is published through the existing
 [`kylescudder/tap`](https://github.com/kylescudder/homebrew-tap) tap:
@@ -73,9 +72,9 @@ Spotify TUI is published through the existing
 brew install kylescudder/tap/spotify-tui
 ```
 
-The formula builds and installs the compatible pinned Spotifyd runtime and
-defines a Homebrew service for it. On its first launch, Spotify TUI registers
-and starts that service through
+The formula is restricted to Apple Silicon. It builds and installs the
+compatible pinned Spotifyd runtime and defines a Homebrew service for it. On
+its first launch, Spotify TUI registers and starts that service through
 `brew services`; subsequent launches reuse it. The release workflow styles,
 audits, builds, installs, and tests the formula on macOS before updating the tap.
 
@@ -88,7 +87,7 @@ brew services stop spotifyd
 brew unlink spotifyd
 ```
 
-### Direct installer on Linux or macOS
+### Direct installer on Linux or Apple Silicon macOS
 
 ```bash
 curl --proto '=https' --proto-redir '=https' --tlsv1.2 -LsSf \
@@ -133,32 +132,10 @@ Useful installer controls are:
 The direct installer does not invoke or modify Homebrew, Nix, Apt, or another
 system package manager.
 
-### Direct installer on Windows
+### Experimental platforms
 
-From PowerShell:
-
-```powershell
-irm https://github.com/kylescudder/spotify-tui/releases/latest/download/install.ps1 | iex
-```
-
-The default destination is
-`%LOCALAPPDATA%\Programs\spotify-tui\bin`, which is added to the user PATH. The
-release archive contains Spotifyd built from the pinned upstream source with
-the portable Rodio backend and Spotify TUI local control. The installer keeps
-that compatible runtime upgraded, preserves existing configuration, adds a user
-Startup entry, and starts the daemon in the current session.
-The inspect-first, version-pinned form is:
-
-```powershell
-Invoke-WebRequest `
-  https://github.com/kylescudder/spotify-tui/releases/latest/download/install.ps1 `
-  -OutFile install-spotify-tui.ps1
-Get-Content .\install-spotify-tui.ps1
-.\install-spotify-tui.ps1 -Version 0.2.0 -NoModifyPath
-```
-
-PowerShell accepts `-ConfigDir`, `-NoDependencies`, `-ForceDependencies`,
-`-NoService`, and `-NoModifyPath` for the equivalent Windows controls.
+Intel macOS and Windows remain experimental source targets. CI tests these
+platforms, but new releases omit their binaries and the PowerShell installer.
 
 ### Release verification
 
@@ -183,13 +160,6 @@ installer supplied it rather than preserving an existing installation:
 rm "$HOME/.local/bin/spotify-tui" "$HOME/.local/bin/spotify-tui-diagnose"
 rm "$HOME/.local/bin/spotifyd"
 ```
-
-On Windows, remove `spotify-tui.exe`, `spotify-tui-diagnose.exe`, and a
-direct-installer-owned `spotifyd.exe` from
-`%LOCALAPPDATA%\Programs\spotify-tui\bin`; remove the generated `spotifyd.cmd`
-from the user Startup directory and then remove the install directory from the
-user PATH if the installer added it. Configuration and OAuth credentials are
-deliberately retained during uninstall.
 
 ## Development
 
@@ -247,7 +217,7 @@ Press `v` from the player, Home, or a catalogue page to open the queue.
 | `Esc` | Return to the previous screen and selection. |
 
 Editing requires the updated patched Spotifyd with `local_control` enabled,
-active on this device. macOS and Windows packages include this runtime. Linux
+active on this device. Apple Silicon macOS packages include this runtime. Linux
 packages use stock Spotifyd/MPRIS and show a read-only view of Spotify's active
 device queue; Linux users can build the patched runtime with `local_control`
 using [the patch instructions](packaging/spotifyd/README.md).
@@ -357,8 +327,8 @@ specific context on a fresh session, configure `playback.startup_uri` as
 described below.
 
 Spotifyd requires a Spotify Premium account. MPRIS and systemd integration are
-Linux-only; macOS and Windows use a per-user discovery file, an ephemeral
-loopback port, and an owner-local random token.
+Linux-only. The macOS and experimental Windows adapters use a per-user
+discovery file, an ephemeral loopback port, and an owner-local random token.
 
 ## Home
 
@@ -426,7 +396,7 @@ playback context, and playlists start the same way. Naming the device means a
 selection works straight after login, before Spotify considers Spotifyd active,
 and always plays locally even if another device is active. This also avoids an
 off-by-one bug in stock Spotifyd 0.4.2's MPRIS `OpenUri` implementation; the
-bundled macOS/Windows runtime selects the exact URI within that context instead
+bundled macOS runtime selects the exact URI within that context instead
 of calculating a track-number offset. If Spotifyd is still starting, the
 selection waits and plays once it connects.
 Play/pause, previous/next, seeking, volume, and now-playing state remain on the
